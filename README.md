@@ -187,6 +187,10 @@ python3 calibrate_belt.py --line line2
 
 `ctrl2`, `cam2`의 포트는 비워 두었다. 장치를 꽂은 뒤 `python3 devices.py`가 보여 주는 이름을 적는다.
 
+## 셀 시뮬레이션
+
+Gazebo(Fortress)로 테이블, 벨트, 카메라, Mirobot 두 대를 띄운다(`./sim.sh`). 치수는 `sim/config/cell.yaml` 한 곳에 있고, 팀 실측이 나오면 그 파일만 고친다. 재야 할 값과 쓰는 법은 `sim.md`에 있다.
+
 ## 판별 대상
 
 1차의 종류는 색 다섯 가지다. 파랑, 초록, 빨강, 보라, 노랑.

@@ -1,0 +1,73 @@
+<?xml version="1.0"?>
+<!-- giro 셀 Gazebo(Fortress) 월드. 셀(테이블·벨트·카메라·두 팔)은 launch가 URDF로 따로 넣는다.
+     여기에는 물리·센서 시스템, 조명, 바닥, 그리고 벨트 위에 둘 시험용 부품만 있다.
+     부품 크기는 임시값이다. 카울은 링 반사 시뮬레이터의 80×60 mm 조각, 머플러는 원통으로 둔다. -->
+<sdf version="1.8">
+  <world name="giro_cell">
+    <physics name="1ms" type="ignored">
+      <max_step_size>0.001</max_step_size>
+      <real_time_factor>1.0</real_time_factor>
+    </physics>
+    <plugin filename="ignition-gazebo-physics-system" name="ignition::gazebo::systems::Physics"/>
+    <plugin filename="ignition-gazebo-user-commands-system" name="ignition::gazebo::systems::UserCommands"/>
+    <plugin filename="ignition-gazebo-scene-broadcaster-system" name="ignition::gazebo::systems::SceneBroadcaster"/>
+    <plugin filename="ignition-gazebo-sensors-system" name="ignition::gazebo::systems::Sensors">
+      <render_engine>ogre2</render_engine>
+    </plugin>
+
+    <scene>
+      <ambient>0.5 0.5 0.5 1</ambient>
+      <background>0.85 0.87 0.88 1</background>
+    </scene>
+    <light type="directional" name="ceiling">
+      <cast_shadows>true</cast_shadows>
+      <pose>0 0 2 0 0 0</pose>
+      <diffuse>0.9 0.9 0.9 1</diffuse>
+      <specular>0.3 0.3 0.3 1</specular>
+      <direction>-0.3 0.2 -1</direction>
+    </light>
+
+    <!-- 바닥. 테이블은 셀 모델에 있고 바닥에서 떠 있다. 바닥은 보기용이다 -->
+    <model name="floor">
+      <static>true</static>
+      <pose>0 0 -0.85 0 0 0</pose>
+      <link name="link">
+        <collision name="c"><geometry><plane><normal>0 0 1</normal><size>6 6</size></plane></geometry></collision>
+        <visual name="v">
+          <geometry><plane><normal>0 0 1</normal><size>6 6</size></plane></geometry>
+          <material><ambient>0.6 0.6 0.6 1</ambient><diffuse>0.6 0.6 0.6 1</diffuse></material>
+        </visual>
+      </link>
+    </model>
+
+    <!-- 시험용 카울 조각. 카메라 바로 아래(원점)에 둔다 -->
+    <model name="cowl_test">
+      <pose>0 0 0.0065 0 0 0</pose>
+      <link name="link">
+        <inertial><mass>0.03</mass>
+          <inertia><ixx>1e-5</ixx><iyy>1e-5</iyy><izz>1e-5</izz></inertia>
+        </inertial>
+        <collision name="c"><geometry><box><size>0.08 0.06 0.012</size></box></geometry></collision>
+        <visual name="v">
+          <geometry><box><size>0.08 0.06 0.012</size></box></geometry>
+          <material><ambient>0.6 0.1 0.08 1</ambient><diffuse>0.82 0.23 0.16 1</diffuse><specular>0.9 0.9 0.9 1</specular></material>
+        </visual>
+      </link>
+    </model>
+
+    <!-- 시험용 머플러. 벨트 폭 방향으로 눕힌 원통 -->
+    <model name="muffler_test">
+      <pose>0.20 0 0.025 1.5708 0 0</pose>
+      <link name="link">
+        <inertial><mass>0.05</mass>
+          <inertia><ixx>3e-5</ixx><iyy>3e-5</iyy><izz>1e-5</izz></inertia>
+        </inertial>
+        <collision name="c"><geometry><cylinder><radius>0.025</radius><length>0.10</length></cylinder></geometry></collision>
+        <visual name="v">
+          <geometry><cylinder><radius>0.025</radius><length>0.10</length></cylinder></geometry>
+          <material><ambient>0.1 0.2 0.5 1</ambient><diffuse>0.18 0.43 0.82 1</diffuse><specular>0.9 0.9 0.9 1</specular></material>
+        </visual>
+      </link>
+    </model>
+  </world>
+</sdf>

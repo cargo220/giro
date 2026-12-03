@@ -1,0 +1,29 @@
+# Gazebo 안의 ros2_control 설정. 컨트롤러 관리자 하나가 두 팔을 함께 맡는다.
+# 팔마다 관절 궤적 컨트롤러가 하나씩 있다. 궤적은 /arm1_controller/joint_trajectory 같은 토픽으로 보낸다.
+controller_manager:
+  ros__parameters:
+    update_rate: 100
+    use_sim_time: true
+
+    joint_state_broadcaster:
+      type: joint_state_broadcaster/JointStateBroadcaster
+
+    arm1_controller:
+      type: joint_trajectory_controller/JointTrajectoryController
+
+    arm2_controller:
+      type: joint_trajectory_controller/JointTrajectoryController
+
+arm1_controller:
+  ros__parameters:
+    joints: [arm1_joint1, arm1_joint2, arm1_joint3, arm1_joint4, arm1_joint5, arm1_joint6]
+    command_interfaces: [position]
+    state_interfaces: [position, velocity]
+    allow_partial_joints_goal: true
+
+arm2_controller:
+  ros__parameters:
+    joints: [arm2_joint1, arm2_joint2, arm2_joint3, arm2_joint4, arm2_joint5, arm2_joint6]
+    command_interfaces: [position]
+    state_interfaces: [position, velocity]
+    allow_partial_joints_goal: true

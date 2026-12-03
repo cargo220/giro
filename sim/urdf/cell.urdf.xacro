@@ -1,0 +1,142 @@
+<?xml version="1.0"?>
+<!-- giro 실습 셀 한 덩어리: 테이블, 벨트, OpenMV 카메라, Mirobot 두 대.
+     치수는 모두 sim/config/cell.yaml에서 읽는다. 원점은 카메라 렌즈 바로 아래의 벨트 윗면이다.
+     두 팔은 한 모델에 이름 앞머리(arm1_, arm2_)를 달리해 넣는다. 컨트롤러 관리자 하나가 두 팔을 함께 맡는다.
+
+     xacro sim/urdf/cell.urdf.xacro cell_file:=… mesh_dir:=… controllers_file:=… -->
+<robot name="giro_cell" xmlns:xacro="http://www.ros.org/wiki/xacro">
+  <xacro:arg name="cell_file" default=""/>
+  <xacro:arg name="mesh_dir" default=""/>
+  <xacro:arg name="controllers_file" default=""/>
+  <!-- 상대 경로는 이 파일이 있는 폴더 기준이다 -->
+  <xacro:include filename="mirobot.xacro"/>
+
+  <xacro:property name="cell" value="${xacro.load_yaml('$(arg cell_file)')}"/>
+  <xacro:property name="belt" value="${cell['belt']}"/>
+  <xacro:property name="table" value="${cell['table']}"/>
+  <xacro:property name="cam" value="${cell['camera']}"/>
+  <xacro:property name="arms" value="${cell['arms']}"/>
+  <xacro:property name="tool" value="${cell['tool']}"/>
+  <xacro:property name="table_top" value="${-belt['height']}"/>
+  <xacro:property name="table_thick" value="0.03"/>
+
+  <link name="world"/>
+
+  <!-- 테이블. 윗면이 벨트 윗면보다 belt.height만큼 낮다 -->
+  <joint name="table_joint" type="fixed">
+    <parent link="world"/>
+    <child link="table"/>
+    <origin xyz="${table['center_x']} ${table['center_y']} ${table_top - table_thick / 2}"/>
+  </joint>
+  <link name="table">
+    <!-- 질량이 없으면 Gazebo가 이 링크를 빼 버린다. 월드에 고정이라 값은 상관없다 -->
+    <inertial>
+      <mass value="10"/>
+      <inertia ixx="1" ixy="0" ixz="0" iyy="1" iyz="0" izz="1"/>
+    </inertial>
+    <visual>
+      <geometry><box size="${table['size_x']} ${table['size_y']} ${table_thick}"/></geometry>
+      <material name="table_color"><color rgba="0.82 0.80 0.74 1"/></material>
+    </visual>
+    <collision>
+      <geometry><box size="${table['size_x']} ${table['size_y']} ${table_thick}"/></geometry>
+    </collision>
+  </link>
+
+  <!-- 벨트. 윗면이 z=0이다. 지금은 움직이지 않는 상자이고, 물건은 위에 놓는다 -->
+  <joint name="belt_joint" type="fixed">
+    <parent link="world"/>
+    <child link="belt"/>
+    <origin xyz="${belt['center_x']} 0 ${-belt['height'] / 2}"/>
+  </joint>
+  <link name="belt">
+    <inertial>
+      <mass value="2"/>
+      <inertia ixx="0.1" ixy="0" ixz="0" iyy="0.1" iyz="0" izz="0.1"/>
+    </inertial>
+    <visual>
+      <geometry><box size="${belt['length']} ${belt['width']} ${belt['height']}"/></geometry>
+      <material name="belt_color"><color rgba="0.08 0.09 0.10 1"/></material>
+    </visual>
+    <collision>
+      <geometry><box size="${belt['length']} ${belt['width']} ${belt['height']}"/></geometry>
+    </collision>
+  </link>
+
+  <!-- OpenMV 카메라. 렌즈가 벨트 윗면을 내려다본다. Gazebo 카메라는 링크의 +x로 보므로 아래로 돌린다 -->
+  <joint name="camera_joint" type="fixed">
+    <parent link="world"/>
+    <child link="camera_link"/>
+    <origin xyz="0 0 ${cam['height']}" rpy="0 ${pi / 2} ${radians(cam['yaw'])}"/>
+  </joint>
+  <link name="camera_link">
+    <!-- 질량이 없으면 Gazebo가 이 링크를 빼면서 카메라 센서도 사라진다 -->
+    <inertial>
+      <mass value="0.02"/>
+      <inertia ixx="1e-6" ixy="0" ixz="0" iyy="1e-6" iyz="0" izz="1e-6"/>
+    </inertial>
+    <visual>
+      <origin xyz="-0.012 0 0"/>
+      <geometry><box size="0.024 0.036 0.036"/></geometry>
+      <material name="camera_color"><color rgba="0.23 0.25 0.28 1"/></material>
+    </visual>
+  </link>
+  <!-- 월드에 고정한 링크가 다른 링크로 합쳐지지 않게 남긴다. 합쳐지면 카메라 센서 자리가 틀어진다 -->
+  <gazebo reference="table_joint"><preserveFixedJoint>true</preserveFixedJoint></gazebo>
+  <gazebo reference="belt_joint"><preserveFixedJoint>true</preserveFixedJoint></gazebo>
+  <gazebo reference="camera_joint"><preserveFixedJoint>true</preserveFixedJoint></gazebo>
+  <gazebo reference="camera_link">
+    <sensor name="openmv" type="camera">
+      <camera>
+        <horizontal_fov>${radians(cam['hfov'])}</horizontal_fov>
+        <image><width>320</width><height>240</height><format>R8G8B8</format></image>
+        <clip><near>0.02</near><far>2.0</far></clip>
+      </camera>
+      <always_on>1</always_on>
+      <update_rate>15</update_rate>
+      <visualize>true</visualize>
+      <topic>sim/camera/image</topic>
+    </sensor>
+  </gazebo>
+
+  <!-- 팔 두 대. 베이스 바닥은 테이블 윗면에서 arms.base_z 위다 -->
+  <xacro:macro name="cell_arm" params="name">
+    <xacro:property name="a" value="${arms[name]}"/>
+    <xacro:mirobot prefix="${name}_" parent="world" mesh_dir="$(arg mesh_dir)"
+                   tool_length="${tool['length']}" tool_radius="${tool['radius']}">
+      <origin xyz="${a['x']} ${a['y']} ${table_top + arms['base_z']}" rpy="0 0 ${radians(a['yaw'])}"/>
+    </xacro:mirobot>
+  </xacro:macro>
+  <xacro:cell_arm name="arm1"/>
+  <xacro:cell_arm name="arm2"/>
+
+  <!-- 두 팔의 관절 열두 개를 Gazebo의 ros2_control로 위치 제어한다 -->
+  <xacro:macro name="arm_joints" params="name">
+    <xacro:property name="n" value="${name}_joint"/>
+    <xacro:macro name="one_joint" params="j">
+      <joint name="${n}${j}">
+        <command_interface name="position"/>
+        <state_interface name="position"><param name="initial_value">0.0</param></state_interface>
+        <state_interface name="velocity"/>
+      </joint>
+    </xacro:macro>
+    <xacro:one_joint j="1"/>
+    <xacro:one_joint j="2"/>
+    <xacro:one_joint j="3"/>
+    <xacro:one_joint j="4"/>
+    <xacro:one_joint j="5"/>
+    <xacro:one_joint j="6"/>
+  </xacro:macro>
+  <ros2_control name="giro_cell" type="system">
+    <hardware>
+      <plugin>gz_ros2_control/GazeboSimSystem</plugin>
+    </hardware>
+    <xacro:arm_joints name="arm1"/>
+    <xacro:arm_joints name="arm2"/>
+  </ros2_control>
+  <gazebo>
+    <plugin filename="gz_ros2_control-system" name="gz_ros2_control::GazeboSimROS2ControlPlugin">
+      <parameters>$(arg controllers_file)</parameters>
+    </plugin>
+  </gazebo>
+</robot>
