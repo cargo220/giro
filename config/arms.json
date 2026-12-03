@@ -5,12 +5,12 @@
     "arm1": {
       "controller": "ctrl1",
       "address": null,
-      "label": "ctrl1(USB 3번 자리) 컨트롤러의 팔"
+      "label": "1번 팔 (ctrl1). 포트는 config/devices.json"
     },
     "arm2": {
       "controller": "ctrl2",
       "address": null,
-      "label": "ctrl2(USB 4번 자리) 컨트롤러의 팔"
+      "label": "2번 팔 (ctrl2). 포트는 config/devices.json"
     }
   },
   "belt_arm": "arm1",

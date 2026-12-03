@@ -16,6 +16,8 @@
 #   스페이스   지금 자리를 이름 붙여 저장       g  저장한 자리로 가기     l  저장한 자리 목록
 #   t          지금 Z를 안전 높이로 정하기. 저장한 자리로 갈 때 이 높이로 올라 지나간다
 #   h → y      원점 복귀. 팔 전체가 움직여 y로 한 번 더 확인받는다
+#   u → y      컨트롤러 USB 쪽 일시 정지(Hold)를 푼다. 쌓여 있던 명령이 바로 실행되니 y로 한 번 더 확인받는다
+#              컨트롤러는 켜지거나 USB가 새로 붙으면 Hold로 시작한다. 그때 한 번 푼다
 #   q          끝. 흡착은 켜 둔 그대로 둔다. 부품을 들고 있으면 먼저 내려놓는다
 #
 # 움직이는 키는 팔이 Idle일 때만 받는다. 키를 누르고 있어도 이동이 쌓이지 않는다.
@@ -26,13 +28,16 @@
 
 import argparse
 import json
+import re
 import shutil
 import sys
 import time
 from datetime import datetime
+from pathlib import Path
 
 import serial
 
+import devices
 import mirobot as mb
 from term_keys import Terminal, width
 
@@ -67,6 +72,7 @@ KEY_HELP = (
     ("l", "목록", "저장한 자리 목록"),
     ("t", "안전높이", "지금 Z를 안전 높이로"),
     ("h → y", "원점", "원점 복귀 (y로 확인)"),
+    ("u → y", "풀기", "일시 정지 풀기 (y로 확인)"),
     ("?", "도움말", "키 목록을 조종 칸에"),
     ("q", "끝", "끝내기"),
 )
@@ -98,7 +104,7 @@ class Teleop:
         self.status = None
         self.busy_until = 0.0
         self.blow_off_at = None
-        self.asking_home = False
+        self.asking = None    # y로 확인을 기다리는 일: "home" 원점 복귀, "resume" 일시 정지 풀기
         self.check = None     # 보낸 명령이 상태에 반영됐는지 볼 것
         self.halted = False   # 컨트롤러가 명령을 쌓아 두는 답을 했다. 다시 띄울 때까지 보내지 않는다
         self.only = only      # 팔 하나만 연 칸이다. 다른 팔·벨트는 그 팔의 칸에서 다룬다
@@ -137,6 +143,8 @@ class Teleop:
         now = self.status[c["field"]]
         if isinstance(now, dict):
             same = max(abs(now[k] - c["before"][k]) for k in now) < 0.05
+        elif isinstance(now, str):
+            same = now == c["before"]
         else:
             same = abs(now - c["before"]) < 0.05
         if same:
@@ -152,7 +160,7 @@ class Teleop:
             return "Alarm이다. 팔 주변을 비우고 h → y로 원점 복귀부터 한다"
         if status["state"] == "Hold":
             return ("Hold(일시 정지)다. 이때 보낸 명령은 쌓였다가 풀리는 순간 실행되니 보내지 않는다."
-                    " 컨트롤러에서 일시 정지를 푼다")
+                    " u로 일시 정지를 푼다(쌓인 명령이 실행된다)")
         if status["state"] in mb.BLOCKED:
             return "%s 중이라 받지 않는다" % status["state"]
         if status["state"] != "Idle" or time.time() < self.busy_until:
@@ -187,6 +195,18 @@ class Teleop:
         self.arm.jog(sx * self.step, sy * self.step, dz, sc * self.step, self.cfg["feed_mm_min"])
         axis = "XYZC"[[sx, sy, sz, sc].index(next(v for v in (sx, sy, sz, sc) if v))]
         self.sent("%s %s%g" % (axis, "+" if sx + sy + sz + sc > 0 else "-", self.step), "pose")
+
+    def home_blocked(self):
+        """원점 복귀를 보내면 안 되면 이유. Alarm은 원점 복귀로 푸는 것이라 막지 않는다.
+        Hold 중에 보낸 원점 복귀는 쌓였다가 일시 정지가 풀리는 순간 팔을 움직인다(2026-12-03)."""
+        if self.status is None:
+            return "팔이 답하지 않는다"
+        if self.status["state"] == "Hold":
+            return ("Hold(일시 정지)다. 이때 보낸 원점 복귀는 쌓였다가 풀리는 순간 팔을 움직이니 보내지 않는다."
+                    " u로 일시 정지를 푼다(쌓인 명령이 실행된다)")
+        if self.status["state"] == "Home":
+            return "이미 원점 복귀 중이다"
+        return None
 
     def pump_blocked(self):
         """흡착을 보내면 안 되면 알리고 True. 흡착도 이동처럼 Hold 중에는 쌓였다가 늦게 실행된다."""
@@ -307,14 +327,21 @@ class Teleop:
 
     def on_key(self, key):
         """키 하나를 처리한다. 끝내야 하면 False."""
-        if self.asking_home:
-            self.asking_home = False
-            if key == "y":
-                if not self.stopped():
+        if self.asking:
+            what, self.asking = self.asking, None
+            if key != "y":
+                self.term.say("%s 취소" % ("원점 복귀" if what == "home" else "일시 정지 풀기"))
+            elif what == "home":
+                why = self.home_blocked()
+                if why:
+                    self.term.say(why)
+                elif not self.stopped():
                     self.arm.home()
                     self.sent("원점 복귀")
-            else:
-                self.term.say("원점 복귀 취소")
+            elif self.status is not None and self.status["state"] == "Hold" and not self.stopped():
+                self.arm.resume()
+                # 풀리면 상태가 Hold에서 바뀐다. 1.5초 뒤에도 Hold면 알린다.
+                self.sent("일시 정지 풀기", "state")
             return True
         if key in JOG:
             self.jog(key)
@@ -348,8 +375,21 @@ class Teleop:
         elif key == "t":
             self.set_safe_z()
         elif key == "h":
-            self.asking_home = True
-            self.term.say("원점 복귀: 팔 전체가 움직인다. 주변이 비었으면 y, 아니면 아무 키")
+            why = self.home_blocked()
+            if why:
+                self.term.say(why)
+            else:
+                self.asking = "home"
+                self.term.say("원점 복귀: 팔 전체가 움직인다. 주변이 비었으면 y, 아니면 아무 키")
+        elif key == "u":
+            if self.status is None:
+                self.term.say("팔이 답하지 않는다")
+            elif self.status["state"] != "Hold":
+                self.term.say("%s 상태다. 일시 정지(Hold)일 때만 푼다" % self.status["state"])
+            elif not self.stopped():
+                self.asking = "resume"
+                self.term.say("일시 정지를 푼다. 쌓여 있던 명령(원점 복귀·이동·흡착)이 바로 실행될 수 있다."
+                              " 팔 주변이 비었으면 y, 아니면 아무 키")
         elif key == "?":
             self.term.say(HELP)
         elif key == "q":
@@ -376,6 +416,17 @@ class Teleop:
         return text
 
 
+def port_text(ref):
+    """설명 칸에 보일 컨트롤러 자리. 장치 이름을 config/devices.json에서 풀어 USB 자리와 연결 여부를 보인다."""
+    try:
+        port = devices.resolve("controller", ref)
+    except devices.DeviceError as exc:
+        return "못 정함 (%s)" % exc
+    m = re.search(r"usb-\d+:([\d.]+):", port)
+    where = "USB %s" % m.group(1) if m else port
+    return where if Path(port).exists() else where + " (지금 없음)"
+
+
 def compact(status):
     p = status["pose"]
     return "%s X%.1f Y%.1f Z%.1f C%.0f 흡착%s" % (
@@ -400,7 +451,8 @@ def print_keys():
     show = lambda v: "-" if v is None else "%g mm" % v
     print()
     for i, (name, a) in enumerate(cfg["arms"].items(), 1):
-        print("팔 %d  %-5s 컨트롤러 %s" % (i, name, a.get("controller") or cfg["port"]))
+        ref = a.get("controller") or cfg["port"]
+        print("팔 %d  %-5s %s → %s" % (i, name, ref, port_text(ref)))
     print("안전 높이 %s   하한 Z %s   속도 %s mm/min" % (
         show(cfg.get("safe_z_mm")), show(cfg.get("z_min_mm")), cfg.get("feed_mm_min")))
     print()

@@ -8,6 +8,7 @@
 # 명령은 WLKATA 공식 SDK(wlkatapython, MIT)의 Mirobot_UART를 따른다.
 #   상태          ?
 #   원점 복귀     $H                          conveyor.py가 이 셀에서 써 온 명령이다
+#   일시 정지 풀기 ~                           줄바꿈 없이 한 글자. 쌓인 명령이 바로 실행된다
 #   흡착          M3 S1000, 불기 M3 S500, 끄기 M3 S0
 #   직교 이동     M20 G90|G91 G00|G01 X Y Z A B C F    X Y Z는 mm, A B C는 끝단 회전(°)
 #   7축(벨트)     M21 G91 G01 D F
@@ -99,6 +100,12 @@ class Controller:
         with self.lock:
             self.ser.write((prefix + command + "\r\n").encode("utf-8"))
 
+    def send_raw(self, address, data):
+        """줄바꿈 없이 보낸다. ~ 같은 즉시 명령은 한 글자만 보낸다."""
+        prefix = "" if address is None else "@%d" % address
+        with self.lock:
+            self.ser.write((prefix + data).encode("utf-8"))
+
     def _lines(self):
         self.buf += self.ser.read(4096)
         *lines, self.buf = self.buf.split(b"\n")
@@ -154,6 +161,11 @@ class Arm:
 
     def home(self):
         self.send("$H")
+
+    def resume(self):
+        """USB 쪽 일시 정지(Hold)를 푼다. 쌓여 있던 명령이 바로 실행되니 부르는 쪽에서 확인을 받는다.
+        2026-11-26 이 셀에서 ~ 한 글자로 Hold가 Idle로 바뀌었다(arm.md)."""
+        self.ctrl.send_raw(self.address, "~")
 
     def belt(self, mm, feed=EXBOX_MOVE_FEED):
         self.send("M21 G91 G01 D%.2f F%d" % (mm, feed))

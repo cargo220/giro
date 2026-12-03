@@ -180,8 +180,8 @@ python3 calibrate_belt.py --line line2
 
 - **장치 이름**: 컨트롤러는 `ctrl1`, `ctrl2`, 카메라는 `cam1`, `cam2`다. 벨트·팔 도구는 컨트롤러 이름을, 카메라 도구는 카메라 이름을 포트 자리에 받는다. 경로를 그대로 줘도 된다.
 - **auto**: 그 종류 장치가 한 대만 꽂혀 있을 때만 그 장치를 고른다. 두 대면 아무거나 잡지 않고 멈춘다.
-- **컨트롤러 포트**: 다기능 컨트롤러(CH340)는 장치 이름에 일련번호가 없어, 두 대면 `/dev/serial/by-id` 이름이 겹친다. 그래서 USB 꽂은 자리 기준인 `/dev/serial/by-path/…`로 적는다. 컨트롤러마다 꽂는 USB 자리를 정해 둔다.
-- **카메라 포트**: OpenMV는 일련번호가 있어 `/dev/serial/by-id/…`로 적는다.
+- **컨트롤러 포트**: 다기능 컨트롤러(CH340) 두 대는 일련번호가 없고 제조사·제품 번호·버전까지 같다. 그래서 `/dev/serial/by-id` 이름이 겹치고, udev로도 장치만 보고는 가를 수 없다. USB 꽂은 자리 기준인 `/dev/serial/by-path/…`로 적고, 컨트롤러 케이블에 이름표를 붙여 늘 같은 허브 구멍에 꽂는다. 허브를 PC의 다른 자리로 옮기면 이름이 바뀌니 `python3 devices.py`로 보고 고친다.
+- **카메라 포트**: OpenMV는 일련번호가 있어 `/dev/serial/by-id/…`로 적는다. 이 이름은 어느 포트·허브에 꽂아도 같은 카메라를 가리킨다. 시스템의 `99-openmv.rules`가 만드는 `/dev/openmvcam`은 카메라가 둘이면 한 대만 가리키니 쓰지 않는다.
 - **라인**: `lines`의 라인마다 namespace, 컨트롤러, 카메라, 보정 파일이 묶여 있다. `line1`은 namespace가 없어 지금까지의 토픽 이름이 그대로다. `line2`는 `config/line2.yaml`을 쓰고, 보정값은 `calibrate_belt.py --line line2`로 다시 잰다.
 - **팔·수집**: 팔은 `config/arms.json`의 팔마다 `controller`를 적는다(`arm.md`). 수집 도구는 `--camera cam2`로 카메라를 고르고, 장비 기록은 `dataset/rig-cam2.json`을 쓴다(`dataset.md`).
 
