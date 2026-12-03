@@ -40,7 +40,7 @@ arms:               # 팔 베이스 바닥 가운데. yaw는 팔 정면(관절�
     yaw: 90
     measured: false
 
-tool:               # 흡착컵. 6축 끝판에서 컵 끝까지
-  length: 0.035     # 2번 컨트롤러가 보고한 Z 195.72가 도구 없는 값 230.72보다 35 mm 낮아 임시로 둔다
-  radius: 0.008
-  measured: false
+tool:               # 흡착컵(박스 표기 WM-AC1002). 6축 끝판 아랫면에서 컵 끝까지
+  length: 0.0155    # 자로 잰 15~16 mm의 가운데(2026-12-03). 컨트롤러에 잡힌 도구 길이 35 mm와 다르다(sim.md)
+  radius: 0.006     # 컵 끝 지름 12 mm. WLKATA 제품 안내서(2022) 7쪽
+  measured: true
