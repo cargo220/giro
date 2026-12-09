@@ -76,14 +76,27 @@ def _full_pose(x, y, z, c):
     return {"x": x, "y": y, "z": z, "a": 0.0, "b": 0.0, "c": c}
 
 
+def _saved(poses, name, missing):
+    """저장한 자리를 (pose, belt)로 푼다. x y z a b c가 다 유한한 숫자여야 한다.
+    없는 이름이면 missing을 이유로 거절한다."""
+    saved = poses.get(name)
+    if saved is None:
+        raise JobRejected(missing)
+    pose = saved.get("pose") if isinstance(saved, dict) else None
+    out = {}
+    for k in ("x", "y", "z", "a", "b", "c"):
+        v = pose.get(k) if isinstance(pose, dict) else None
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+            raise JobRejected("저장한 자리 %s에 %s이 없다" % (name, k))
+        out[k] = float(v)
+    return out, saved.get("belt")
+
+
 def _spot(spec, status, s, poses, calib, label):
     """pick·place 한 곳을 (pose, belt)로 푼다. 좌표는 보정 범위 안이어야 한다."""
     if "name" in spec:
-        saved = poses.get(spec["name"])
-        if saved is None:
-            raise JobRejected("%s 자리 '%s'가 저장돼 있지 않다" % (label, spec["name"]))
-        pose = dict(saved["pose"])
-        return pose, saved.get("belt", spec.get("belt"))
+        pose, belt = _saved(poses, spec["name"], "%s 자리 '%s'가 저장돼 있지 않다" % (label, spec["name"]))
+        return pose, belt if belt is not None else spec.get("belt")
     x, y, z = (_num(spec[k], "%s %s" % (label, k)) for k in ("x", "y", "z"))
     if calib is None:
         raise JobRejected("%s 좌표를 쓰려면 이 팔의 보정 파일이 있어야 한다(보정 없음)" % label)
@@ -116,10 +129,7 @@ def _lift_over(status, s, pose, feed):
 def _plan_move(cmd, status, s, poses, own_line):
     belt = None
     if "name" in cmd:
-        if cmd["name"] not in poses:
-            raise JobRejected("자리 '%s'가 저장돼 있지 않다" % cmd["name"])
-        saved = poses[cmd["name"]]
-        pose, belt = dict(saved["pose"]), saved.get("belt")
+        pose, belt = _saved(poses, cmd["name"], "자리 '%s'가 저장돼 있지 않다" % cmd["name"])
     else:
         p = cmd["pose"]
         pose = {"x": _num(p["x"], "x"), "y": _num(p["y"], "y"), "z": _num(p["z"], "z"),

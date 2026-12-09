@@ -32,12 +32,15 @@ HOLD_REPEAT_SEC = 0.5            # 남의 벨트 잡기 요청을 다시 보내�
 HOLD_WAIT_SEC = 2.0              # 이 안에 남의 벨트가 서지 않으면 작업 실패
 STOPPED_SEC = 0.3                # D축 위치가 이만큼 그대로면 벨트가 선 것
 BELT_END_TOL = 0.05              # 보낸 벨트 이동이 끝났다고 보는 D축 거리(mm)
+ARM_STILL_SEC = 1.5              # 실패한 작업의 남의 벨트는 팔이 이만큼 그대로일 때 놓는다
+STILL_TOL = 0.05                 # 팔이 "그대로"로 보는 좌표·관절 차이(mm, °)
 LOG_KEEP = 20
 STOPPED = "멈춤"
 EPS = 1e-6                       # 0.05초씩 더한 시계의 부동소수 오차
 
 STATUS_CMD = b"?\r\n"
 D_RE = re.compile(rb"D(-?[\d.]+)")
+F_RE = re.compile(rb"F(\d+)")
 POSE_KEYS = ("x", "y", "z", "a", "b", "c")
 
 
@@ -96,6 +99,10 @@ class CellController:
         self._direction = 0
         self._belt_end = None        # 보낸 벨트 이동이 다 끝났을 때의 D축 위치. 끝나면 None
         self._belt_sent_at = None
+        # 남은 벨트 이동은 칸만이거나 거리 이동 하나다(거리 이동은 벨트가 다 선 뒤에 나가고,
+        # 그 뒤의 칸은 거리 이동이 끝나기를 기다린다). 그래서 한 방향이다.
+        self._belt_feed = None       # 남은 벨트 이동 중 가장 느린 속도(mm/min)
+        self._belt_dist = False      # 남은 벨트 이동이 거리 이동이다
         self._move_request = None
         self._home_requested = False
         self._d_last = None
@@ -107,6 +114,12 @@ class CellController:
         self._job = None
         self._done = []
         self._foreign = {}           # 이 작업이 잡은 남의 라인: 마지막 요청 시각
+        # 실패한 작업이 잡았던 남의 라인. 보낸 팔 이동이 아직 남았을 수 있어 바로 놓지 않고
+        # 잡기를 이어 가다가 팔이 멎으면 놓는다(_check_linger).
+        self._linger = {}
+        self._still_ref = None       # 팔 좌표·관절 비교 기준
+        self._still_since = None     # 팔이 마지막으로 움직인 시각
+        self._blocked_at = None      # 팔 이동이 줄에서 기다릴 수 있는 때(Hold·거리 이동·답 없음)를 마지막으로 본 시각
 
     # ----- 벨트 -----
     @property
@@ -286,7 +299,11 @@ class CellController:
             self._closed = True
             self.value = 0
             if self._job is not None:
-                self._finish_job(False, "컨트롤러를 닫았다", calls)
+                self._finish_job(False, "컨트롤러를 닫았다", calls, release_now=True)
+            # 닫을 때는 바로 놓는다. 노드가 내려가면 잡기 기한(1.5초)으로도 저절로 풀린다.
+            for line in self._linger:
+                calls.append((line, self.arm, False))
+            self._linger.clear()
         self._call(calls)
         try:
             self.ser.close()
@@ -308,10 +325,11 @@ class CellController:
                 self._read(now, calls)
                 self._expire_holds(now)
                 self._settle(now)
+                self._renew_foreign(now, calls)
                 if not self._halted:
-                    self._renew_foreign(now, calls)
                     self._step_job(now, held, calls)
                     self._step_belt(now)
+                self._check_linger(now, calls)
             except serial.SerialException as exc:
                 self._disconnect("포트 오류: %s" % exc, calls)
         self._call(calls)
@@ -357,6 +375,9 @@ class CellController:
         self.position = st["d"]
         if self._d_last is None or abs(st["d"] - self._d_last) > EPS:
             self._d_last, self._d_since = st["d"], now
+        ref = [st["pose"][k] for k in POSE_KEYS] + [st["joints"]["J%d" % i] for i in range(1, 7)]
+        if self._still_ref is None or any(abs(a - b) > STILL_TOL for a, b in zip(ref, self._still_ref)):
+            self._still_ref, self._still_since = ref, now
         cur = self._job["cur"] if self._job else None
         if cur is not None and cur["kind"] == "motion":
             cur["hits"] = cur["hits"] + 1 if self._arrived(cur, st) else 0
@@ -387,6 +408,9 @@ class CellController:
         self.value, self._move_request, self._home_requested, self._deferred = 0, None, False, None
         if self._job is not None:
             self._finish_job(False, "포트 오류로 컨트롤러와 끊겼다: %s" % why, calls)
+        # 팔이 멎었는지 더 볼 수 없다. 놓는다고 알리지 않고 다시 요청도 하지 않는다.
+        # 그 라인은 잡기 기한(1.5초)이 지나면 저절로 풀린다(노드가 죽었을 때와 같다).
+        self._linger.clear()
 
     def _call(self, calls):
         for line, holder, on in calls:
@@ -432,10 +456,15 @@ class CellController:
         """보낸 벨트 이동이 끝났는지 본다. D축이 끝 위치에 왔거나, 컨트롤러가 Idle(쌓인 명령 없음)이면 끝."""
         if self._belt_end is None or self._status is None:
             return
-        if abs(self._status["d"] - self._belt_end) <= BELT_END_TOL:
-            self._belt_end = None
-        elif self._status["state"] == "Idle" and now - self._belt_sent_at >= REJECT_SEC - EPS:
-            self._belt_end = None
+        if (abs(self._status["d"] - self._belt_end) <= BELT_END_TOL
+                or (self._status["state"] == "Idle" and now - self._belt_sent_at >= REJECT_SEC - EPS)):
+            self._belt_end, self._belt_feed, self._belt_dist = None, None, False
+
+    def _belt_left_sec(self):
+        """보낸 벨트 이동이 다 끝날 때까지 남은 시간(가장 느린 속도로 잡는다). 같은 줄의 팔 이동은 그 뒤에 선다."""
+        if self._belt_end is None or self.position is None or not self._belt_feed:
+            return 0.0
+        return abs(self._belt_end - self.position) / self._belt_feed * 60.0
 
     def _belt_stopped(self, now):
         if self._dead() or self._fresh(now) is None or self._d_since is None:
@@ -443,11 +472,15 @@ class CellController:
         return (self.value == 0 and self._move_request is None and not self._home_requested
                 and self._belt_end is None and now - self._d_since >= STOPPED_SEC - EPS)
 
-    def _send_belt(self, cmd, now):
+    def _send_belt(self, cmd, now, dist=False):
         self._write(cmd)
         delta = float(D_RE.search(cmd).group(1))
-        base = self._belt_end if self._belt_end is not None else self.position
-        self._belt_end = base + delta
+        feed = max(int(F_RE.search(cmd).group(1)), 1)
+        if self._belt_end is None:
+            self._belt_end, self._belt_feed = self.position + delta, feed
+        else:
+            self._belt_end, self._belt_feed = self._belt_end + delta, min(self._belt_feed, feed)
+        self._belt_dist = dist
         self._belt_sent_at = now
 
     def _after_home(self):
@@ -456,6 +489,7 @@ class CellController:
         if self._status is not None:
             self._status = dict(self._status, state="Home")
         self.value, self._target, self._belt_end, self._move_request = 0, None, None, None
+        self._belt_feed, self._belt_dist = None, False
 
     def _step_belt(self, now):
         st = self._fresh(now)
@@ -478,7 +512,7 @@ class CellController:
             # 거리 이동 뒤 계속 돌리기는 그 이동이 끝난 자리에서 다시 잰다.
             self._target, self._direction = None, 0
             if abs(mm) >= 0.01:
-                self._send_belt(b"M21 G91 G01 D%.2f F%d\r\n" % (mm, feed), now)
+                self._send_belt(b"M21 G91 G01 D%.2f F%d\r\n" % (mm, feed), now, dist=True)
         # 방향을 바꿀 때는 팔이 아니라 보낸 벨트 이동이 끝나기를 기다린다.
         belt_state = raw if raw in mb.BLOCKED else ("Run" if self._belt_end is not None else "Idle")
         cmd, self._target, self._direction = conveyor.belt_chunk(
@@ -542,20 +576,54 @@ class CellController:
         return ""
 
     def _renew_foreign(self, now, calls):
-        for line, last in list(self._foreign.items()):
-            if now - last >= HOLD_REPEAT_SEC - EPS:
-                self._foreign[line] = now
-                calls.append((line, self.arm, True))
+        for held in (self._foreign, self._linger):
+            for line, last in list(held.items()):
+                if now - last >= HOLD_REPEAT_SEC - EPS:
+                    held[line] = now
+                    calls.append((line, self.arm, True))
 
-    def _finish_job(self, ok, reason, calls):
+    def _finish_job(self, ok, reason, calls, release_now=False):
         job, self._job = self._job, None
         self._done.append({"id": job["id"], "op": job["op"], "ok": ok, "reason": reason})
-        for line in self._foreign:
-            calls.append((line, self.arm, False))
+        if ok or release_now:
+            # 성공이면 보낸 팔 이동이 모두 닿았다. 바로 놓는다.
+            for line in self._foreign:
+                calls.append((line, self.arm, False))
+        else:
+            # 실패면 보낸 팔 이동이 같은 줄의 벨트 이동 뒤에 아직 남았을 수 있다. 팔이 멎을 때까지 잡아 둔다.
+            self._linger.update(self._foreign)
         self._foreign.clear()
+
+    def _check_linger(self, now, calls):
+        """실패한 작업이 잡았던 남의 벨트를 놓아도 되면 놓는다:
+        Hold가 아니고, 자기 벨트의 거리 이동이 남지 않았고, 팔 좌표·관절이 1.5초 동안 그대로일 때.
+        Hold·거리 이동·답 없음이 있던 동안은 팔이 줄에서 기다리는 중일 수 있어, 1.5초는 그것이 끝난 뒤부터 센다."""
+        st = self._fresh(now)
+        if (st is None or st["state"] == "Hold" or self._move_request is not None
+                or (self._belt_end is not None and self._belt_dist)):
+            self._blocked_at = now
+            return
+        if not self._linger or self._still_since is None:
+            return
+        quiet_from = max(self._still_since, self._blocked_at if self._blocked_at is not None else 0.0)
+        if now - quiet_from < ARM_STILL_SEC - EPS:
+            return
+        for line in self._linger:
+            calls.append((line, self.arm, False))
+        self._linger.clear()
 
     def _step_job(self, now, held, calls):
         job = self._job
+        try:
+            self._advance_job(job, now, held, calls)
+        except serial.SerialException:
+            raise
+        except Exception as exc:
+            # 단계 자료가 틀린 것 같은 예상 못 한 오류다. 그 작업만 실패로 끝내고 컨트롤러(벨트)는 그대로 돈다.
+            if job is not None and self._job is job:
+                self._finish_job(False, "단계를 처리하지 못했다: %s %s" % (type(exc).__name__, exc), calls)
+
+    def _advance_job(self, job, now, held, calls):
         while job is not None and self._job is job:
             cur = job["cur"]
             if cur is not None:
@@ -581,6 +649,8 @@ class CellController:
         """단계를 시작한다(보낼 것은 보낸다). 보내지 못하면 이유를 돌려준다."""
         kind = step[0]
         if kind == "hold":
+            # 앞 작업이 실패해 잡아 둔 라인이면 이 작업이 이어받는다.
+            self._linger.pop(step[1], None)
             self._foreign[step[1]] = now
             calls.append((step[1], self.arm, True))
             job["cur"] = {"kind": "hold", "line": step[1], "t0": now}
@@ -609,12 +679,13 @@ class CellController:
             self._wire.pump(step[1])
             job["cur"] = {"kind": "done"}       # 앞 단계가 끝났으니 보내고 끝
             return None
+        # 목표와 기한을 먼저 다 정한 뒤에 보낸다(계산이 틀리면 아무것도 나가지 않게).
         if kind == "move":
             _, pose, feed = step
             target = {k: float(pose[k]) for k in POSE_KEYS}
             here = st["pose"]
             dist = math.dist([here[k] for k in "xyz"], [target[k] for k in "xyz"])
-            self._wire.move_to(target, feed)
+            send = lambda: self._wire.move_to(target, feed)
             space = "pose"
         elif kind == "jog":
             _, dx, dy, dz, dc, feed = step
@@ -622,20 +693,23 @@ class CellController:
             for k, d in (("x", dx), ("y", dy), ("z", dz), ("c", dc)):
                 target[k] += d
             dist = math.sqrt(dx * dx + dy * dy + dz * dz)
-            self._wire.jog(dx, dy, dz, dc, feed)
+            send = lambda: self._wire.jog(dx, dy, dz, dc, feed)
             space = "pose"
         elif kind == "jog_joint":
             _, joint, deg, feed = step
             target = dict(st["joints"])
             target["J%d" % joint] += deg
             dist = abs(deg)
-            self._wire.jog_joint(joint, deg, feed)
+            send = lambda: self._wire.jog_joint(joint, deg, feed)
             space = "joints"
         else:
             return "모르는 단계 %r" % (kind,)
-        expected = dist / max(float(feed), 1.0) * 60.0
-        job["cur"] = {"kind": "motion", "space": space, "target": target, "t0": now, "hits": 0,
-                      "deadline": now + expected + TIMEOUT_MARGIN_SEC, "mark": self._log_n}
+        # 같은 줄에 먼저 쌓인 벨트 이동이 끝나야 팔이 출발하니 그 시간도 기한에 넣는다.
+        expected = self._belt_left_sec() + dist / max(float(feed), 1.0) * 60.0
+        cur = {"kind": "motion", "space": space, "target": target, "t0": now, "hits": 0,
+               "deadline": now + expected + TIMEOUT_MARGIN_SEC, "mark": self._log_n}
+        send()
+        job["cur"] = cur
         return None
 
     def _arrived(self, cur, st):

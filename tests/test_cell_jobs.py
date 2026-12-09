@@ -73,6 +73,20 @@ class PlanJobTest(unittest.TestCase):
         with self.assertRaises(cj.JobRejected):
             cj.plan_job({"op": "move", "name": "rework"}, None, S, POSES, None, "line1")   # 답 없음
 
+    def test_saved_pose_needs_all_axes(self):
+        partial = {k: v for k, v in POSES["rework"]["pose"].items() if k != "a"}
+        poses = dict(POSES, partial={"pose": partial}, bad={"pose": dict(POSES["rework"]["pose"], b="0")})
+        coord = {"x": 230.0, "y": 10.0, "z": 55.0}
+        cases = [({"op": "move", "name": "partial"}, "저장한 자리 partial에 a이 없다"),
+                 ({"op": "move", "name": "bad"}, "저장한 자리 bad에 b이 없다"),
+                 ({"op": "pick_place", "pick": {"name": "partial"}, "place": {"name": "rework"}},
+                  "저장한 자리 partial에 a이 없다"),
+                 ({"op": "pick_place", "pick": coord, "place": {"name": "bad"}}, "저장한 자리 bad에 b이 없다")]
+        for cmd, reason in cases:
+            with self.assertRaises(cj.JobRejected) as ctx:
+                cj.plan_job(cmd, HERE, S, poses, CALIB, "line1")
+            self.assertEqual(str(ctx.exception), reason)
+
     def test_heights_above_safe_z(self):
         pick = {"op": "pick_place", "pick": {"x": 230.0, "y": 10.0, "z": 55.0}, "place": {"name": "rework"}}
         high = dict(HERE, pose=dict(HERE["pose"], z=200.0))
