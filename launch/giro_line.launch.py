@@ -10,8 +10,12 @@
 # belt_port, cam_port를 주면 라인 설정 대신 그 값(경로나 장치 이름)을 쓴다.
 # 시작 전: OpenMV IDE 연결을 끊고, Mirobot이 Alarm이면 팔 주변을 비운 뒤 원점 복귀를 해 둔다.
 #
+# 노드 목록은 launch/line_parts.py가 만든다. 여러 라인은 giro_cell.launch.py로 한 번에 띄운다.
+#
 # 띄우는 것
-#   conveyor_node.py      벨트(기본은 다기능 컨트롤러 D축). /conveyor/speed·/conveyor/stop·/blocks 구독
+#   cell_node.py          belt_mode:=exbox(기본)일 때. 컨트롤러 하나의 벨트(D축)와 그 컨트롤러의 팔.
+#                         벨트 토픽은 conveyor_node.py와 같고 팔은 /armN/cmd·done·state로 받는다. arm 없으면 벨트만
+#   conveyor_node.py      belt_mode:=ms4220일 때. RS485 직결 벨트. /conveyor/speed·/conveyor/stop·/blocks 구독
 #   block_bridge_node.py  USB로 OpenMV에 camera-ros.py를 올려 /blocks·/camera/image_raw 발행
 #                         camera:=false면 띄우지 않는다. 그동안 OpenMV IDE는 연결을 끊어 둔다
 #   rqt_image_view        /camera/image_raw 화면. image_view:=false면 띄우지 않는다
@@ -35,17 +39,9 @@ from launch.substitutions import LaunchConfiguration
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
-import devices  # noqa: E402  저장소 폴더를 경로에 넣은 뒤에 불러온다
-
-
-def script(name, namespace, *params):
-    # 노드 스크립트를 python3로 돌리고 namespace와 ROS 파라미터를 붙인다.
-    cmd = ["python3", str(ROOT / name), "--ros-args"]
-    if namespace:
-        cmd += ["-r", "__ns:=/" + namespace]
-    for key, value in params:
-        cmd += ["-p", [key, ":=", value]]
-    return cmd
+sys.path.insert(0, str(ROOT / "launch"))
+import devices  # noqa: E402  저장소·launch 폴더를 경로에 넣은 뒤에 불러온다
+import line_parts  # noqa: E402
 
 
 def generate_launch_description():
@@ -83,54 +79,13 @@ def generate_launch_description():
 
 
 def line_actions(context):
-    """라인 이름으로 namespace·포트·보정 파일을 정해 노드들을 만든다."""
+    """라인 이름으로 노드들을 만들고, 키보드 창과 그 종료 처리를 붙인다."""
     arg = lambda name: LaunchConfiguration(name).perform(context)
-    line = devices.line(arg("line"))
-    ns = line.get("namespace", "")
-    belt_port = arg("belt_port") or line["controller"]
-    cam_port = arg("cam_port") or line["camera"]
-    params_file = str(ROOT / line["params"])
-    image_topic = "/%s/camera/image_raw" % ns if ns else "/camera/image_raw"
-
-    conveyor = ExecuteProcess(
-        name="conveyor",
-        cmd=script("conveyor_node.py", ns,
-                   ("mode", LaunchConfiguration("belt_mode")),
-                   ("port", belt_port),
-                   ("address", LaunchConfiguration("address")),
-                   ("pause_sec", LaunchConfiguration("pause_sec"))),
-        output="screen",
-    )
-    scripts = {"block": "camera-ros.py", "obj": "camera-obj.py"}
-    detect = arg("detect")
-    if detect not in scripts:
-        raise RuntimeError("detect는 block이나 obj다: %s" % detect)
-    bridge = ExecuteProcess(
-        name="block_bridge",
-        cmd=script("block_bridge_node.py", ns,
-                   ("port", cam_port),
-                   ("script", str(ROOT / scripts[detect]))),
-        output="screen",
-        condition=IfCondition(LaunchConfiguration("camera")),
-    )
-    controller = ExecuteProcess(
-        name="line_controller",
-        cmd=script("line_controller_node.py", ns,
-                   ("auto", LaunchConfiguration("auto")))
-        + ["--params-file", params_file],
-        output="screen",
-    )
-    image_view = ExecuteProcess(
-        name="image_view",
-        cmd=["ros2", "run", "rqt_image_view", "rqt_image_view", image_topic],
-        output="screen",
-        # Qt 창은 SIGINT에 잘 반응하지 않는다. 오래 기다리지 않고 1초 뒤 SIGTERM으로 닫는다.
-        sigterm_timeout="1",
-        condition=IfCondition(LaunchConfiguration("image_view")),
-    )
+    ns = devices.line(arg("line")).get("namespace", "")
+    nodes = line_parts.actions(context, arg("line"))
     teleop = ExecuteProcess(
         name="conveyor_teleop",
-        cmd=script("conveyor_teleop.py", ns,
+        cmd=line_parts.script("conveyor_teleop.py", ns,
                    ("speed", LaunchConfiguration("speed"))),
         prefix=LaunchConfiguration("terminal"),
         output="screen",
@@ -141,4 +96,4 @@ def line_actions(context):
         target_action=teleop,
         on_exit=[EmitEvent(event=Shutdown(reason="키보드 창 종료"))],
     ))
-    return [conveyor, bridge, controller, image_view, teleop, stop_with_teleop]
+    return nodes + [teleop, stop_with_teleop]

@@ -1,0 +1,89 @@
+# 라인 한 줄이 띄우는 노드 목록. giro_line.launch.py와 giro_cell.launch.py가 같이 쓴다.
+# describe()는 ROS 없이 시험할 수 있는 순수 함수이고, actions()가 그것을 ExecuteProcess로 바꾼다.
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+import devices  # noqa: E402  저장소 폴더를 경로에 넣은 뒤에 불러온다
+import mirobot  # noqa: E402
+
+CAMERA_SCRIPTS = {"block": "camera-ros.py", "obj": "camera-obj.py"}
+# describe()가 받는 opts 키. 런치 인자 이름과 같다.
+OPT_KEYS = ("belt_mode", "belt_port", "address", "pause_sec", "auto", "camera", "cam_port",
+            "image_view", "arms", "detect")
+# 런치 파일이 선언하지 않은 인자의 처음 값.
+DEFAULTS = {"belt_port": "", "address": "10", "pause_sec": "0.0", "cam_port": "", "arms": "true",
+            "detect": "block"}
+
+
+def describe(line_name, opts, devices_cfg=None, arms_cfg=None):
+    """라인의 노드 목록. 항목은 {name, script, namespace, params, extra}다."""
+    line = devices.line(line_name, devices_cfg)
+    ns = line.get("namespace", "")
+    controller = opts.get("belt_port") or line["controller"]
+    nodes = []
+    if opts["belt_mode"] == "exbox":
+        arm = "none"
+        if opts.get("arms", "true") != "false":
+            cfg = arms_cfg if arms_cfg is not None else mirobot.load_config()
+            arm = mirobot.arm_for_controller(cfg, controller) or "none"
+        nodes.append({"name": "cell_" + line_name, "script": "cell_node.py", "namespace": ns,
+                      "params": [("controller", controller), ("line", line_name), ("arm", arm),
+                                 ("pause_sec", opts["pause_sec"])],
+                      "extra": []})
+    else:
+        nodes.append({"name": "conveyor_" + line_name, "script": "conveyor_node.py", "namespace": ns,
+                      "params": [("mode", opts["belt_mode"]), ("port", controller),
+                                 ("address", opts["address"]), ("pause_sec", opts["pause_sec"])],
+                      "extra": []})
+    if opts["camera"] == "true":
+        detect = opts.get("detect", "block")
+        if detect not in CAMERA_SCRIPTS:
+            raise RuntimeError("detect는 block이나 obj다: %s" % detect)
+        nodes.append({"name": "block_bridge_" + line_name, "script": "block_bridge_node.py", "namespace": ns,
+                      "params": [("port", opts.get("cam_port") or line["camera"]),
+                                 ("script", str(ROOT / CAMERA_SCRIPTS[detect]))],
+                      "extra": []})
+    nodes.append({"name": "line_controller_" + line_name, "script": "line_controller_node.py", "namespace": ns,
+                  "params": [("auto", opts["auto"])],
+                  "extra": ["--params-file", str(ROOT / line["params"])]})
+    if opts["image_view"] == "true":
+        topic = "/%s/camera/image_raw" % ns if ns else "/camera/image_raw"
+        nodes.append({"name": "image_view_" + line_name, "script": "rqt_image_view", "namespace": ns,
+                      "params": [], "extra": [topic]})
+    return nodes
+
+
+def script(name, namespace, *params):
+    # 노드 스크립트를 python3로 돌리고 namespace와 ROS 파라미터를 붙인다.
+    cmd = ["python3", str(ROOT / name), "--ros-args"]
+    if namespace:
+        cmd += ["-r", "__ns:=/" + namespace]
+    for key, value in params:
+        cmd += ["-p", [key, ":=", value]]
+    return cmd
+
+
+def actions(context, line_name):
+    """describe() 결과를 ExecuteProcess로 바꾼다. 런치 인자는 context에서 읽는다."""
+    from launch.actions import ExecuteProcess
+    from launch.substitutions import LaunchConfiguration
+
+    opts = dict(DEFAULTS)
+    for key in OPT_KEYS:
+        try:
+            opts[key] = LaunchConfiguration(key).perform(context)
+        except Exception:
+            pass  # 런치 파일이 선언하지 않은 인자는 DEFAULTS를 쓴다
+    result = []
+    for node in describe(line_name, opts):
+        if node["script"].endswith(".py"):
+            cmd = script(node["script"], node["namespace"], *node["params"]) + node["extra"]
+            kwargs = {}
+        else:
+            cmd = ["ros2", "run", "rqt_image_view", node["script"]] + node["extra"]
+            # Qt 창은 SIGINT에 잘 반응하지 않는다. 오래 기다리지 않고 1초 뒤 SIGTERM으로 닫는다.
+            kwargs = {"sigterm_timeout": "1"}
+        result.append(ExecuteProcess(name=node["name"], cmd=cmd, output="screen", **kwargs))
+    return result
