@@ -86,14 +86,32 @@ class RosArmTest(unittest.TestCase):
         msgs = wait(lambda: self.arm.ctrl.pop_messages())
         self.assertTrue(any("안전 높이" in m for m in msgs), msgs)
 
-    def test_belt_publishes_move(self):
-        got = []
-        sub = self.link.node.create_subscription(Float32, "conveyor/move", lambda m: got.append(m.data), 10)
-        wait(lambda: self.link.node.count_publishers("conveyor/move") >= 0)
-        self.arm.belt(-12.0)
-        wait(lambda: got)
-        self.assertAlmostEqual(got[0], -12.0, places=3)
-        self.link.node.destroy_subscription(sub)
+    def test_first_belt_call_reaches_controller(self):
+        import arm_ros
+        # 막 만든 대리 객체의 첫 belt()가 그대로 닿아야 한다(발견 전 발행으로 사라지면 안 된다).
+        fresh = arm_ros.RosArm(self.link, self.cfg, "arm1",
+                               devices_cfg={"lines": {"line1": {"namespace": "", "controller": "ctrl1"}}})
+        fresh.belt(-12.0)
+        wait(lambda: any("D-12" in c for c in self.ser.log))
+
+    def _state_msg(self, log):
+        return String(data=json.dumps({"state": "Idle", "pose": {}, "joints": {}, "d": 0, "pump": 0,
+                                       "job": None, "log": log}))
+
+    def test_log_skips_backlog_and_survives_node_restart(self):
+        self.executor.remove_node(self.node)       # 진짜 상태가 끼어들지 않게 한다
+        time.sleep(0.1)
+        arm = self.arm
+        arm._last_seq = None
+        arm.ctrl.pop_messages()
+        arm._on_state(self._state_msg([[1, "옛 줄"], [2, "옛 줄2"]]))
+        self.assertEqual(arm.ctrl.pop_messages(), [])          # 시작 전 줄은 내지 않는다
+        arm._on_state(self._state_msg([[1, "옛 줄"], [2, "옛 줄2"], [3, "새 줄"]]))
+        self.assertEqual(arm.ctrl.pop_messages(), ["새 줄"])
+        arm._on_state(self._state_msg([[1, "다시 뜬 뒤 첫 줄"]]))   # 번호가 줄었다
+        self.assertEqual(arm.ctrl.pop_messages(), ["다시 뜬 뒤 첫 줄"])
+        arm._on_state(self._state_msg([[1, "다시 뜬 뒤 첫 줄"], [2, "둘째"]]))
+        self.assertEqual(arm.ctrl.pop_messages(), ["둘째"])
 
     def test_stale_state_is_none(self):
         wait(lambda: self.arm.status())

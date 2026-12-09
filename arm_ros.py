@@ -18,6 +18,7 @@ import calib_arm
 import devices
 
 STATE_FRESH_SEC = 1.0       # 이 시간 안에 상태를 받아야 믿는다
+BELT_DISCOVER_SEC = 1.0     # 벨트 구독자가 보이길 기다리는 최대 시간
 MAX_DONE = 200              # 기억해 둘 done 개수
 
 
@@ -75,11 +76,16 @@ class RosArm:
         self.ctrl = _Ctrl()
         self._lock = threading.Lock()
         self._state = None          # (받은 시각, 사전)
-        self._last_seq = 0
+        self._last_seq = None       # None이면 아직 상태를 못 받은 것
         self._done = {}
         self._order = deque()
         self._belt_pub = None
         node = link.node
+        _, line = devices.line_for_controller(self.controller, devices_cfg)
+        if line is not None:
+            ns = (line.get("namespace") or "").strip("/")
+            topic = "/%s/conveyor/move" % ns if ns else "/conveyor/move"
+            self._belt_pub = node.create_publisher(Float32, topic, 10)
         self.cmd_pub = node.create_publisher(String, "/%s/cmd" % name, 10)
         node.create_subscription(String, "/%s/state" % name, self._on_state, 10)
         node.create_subscription(String, "/%s/done" % name, self._on_done, 10)
@@ -93,12 +99,19 @@ class RosArm:
         if not isinstance(st, dict):
             return
         with self._lock:
-            self._state = (time.time(), st)
-            for entry in st.get("log") or []:
-                seq, line = entry[0], entry[1]
+            self._state = (time.monotonic(), st)
+            log = [(e[0], e[1]) for e in st.get("log") or []]
+            top = max((q for q, _ in log), default=0)
+            if self._last_seq is None:
+                # 도구를 띄우기 전의 줄은 새 소식이 아니다.
+                self._last_seq = top
+                return
+            if top < self._last_seq:
+                self._last_seq = 0          # 노드가 다시 떠서 번호가 처음부터 시작했다
+            for seq, line in log:
                 if seq > self._last_seq:
-                    self._last_seq = seq
                     self.ctrl.add(line)
+            self._last_seq = max(self._last_seq, top)
 
     def _on_done(self, msg):
         try:
@@ -120,7 +133,7 @@ class RosArm:
     def status(self):
         with self._lock:
             got = self._state
-        if got is None or time.time() - got[0] > STATE_FRESH_SEC:
+        if got is None or time.monotonic() - got[0] > STATE_FRESH_SEC:
             return None
         st = got[1]
         if st.get("pose") is None or st.get("joints") is None:
@@ -136,12 +149,12 @@ class RosArm:
         return cid
 
     def wait_done(self, cid, timeout):
-        end = time.time() + timeout
+        end = time.monotonic() + timeout
         while True:
             with self._lock:
                 if cid in self._done:
                     return self._done[cid]
-            if time.time() >= end:
+            if time.monotonic() >= end:
                 return None
             time.sleep(0.02)
 
@@ -171,12 +184,11 @@ class RosArm:
     def belt(self, mm):
         """이 팔 컨트롤러의 벨트(D축)를 mm만큼 옮긴다."""
         if self._belt_pub is None:
-            _, line = devices.line_for_controller(self.controller, self.devices_cfg)
-            if line is None:
-                raise RuntimeError("컨트롤러 %s를 쓰는 라인이 없다" % self.controller)
-            ns = (line.get("namespace") or "").strip("/")
-            topic = "/%s/conveyor/move" % ns if ns else "/conveyor/move"
-            self._belt_pub = self.link.node.create_publisher(Float32, topic, 10)
+            raise RuntimeError("컨트롤러 %s를 쓰는 라인이 없다" % self.controller)
+        # 발견이 끝나기 전에 보내면 첫 명령이 사라진다. 구독자가 보일 때까지 잠깐 기다린다.
+        end = time.monotonic() + BELT_DISCOVER_SEC
+        while self._belt_pub.get_subscription_count() == 0 and time.monotonic() < end:
+            time.sleep(0.02)
         self._belt_pub.publish(Float32(data=float(mm)))
 
 
