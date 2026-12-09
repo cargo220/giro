@@ -22,15 +22,17 @@
   "lines": {
     "line1": {
       "namespace": "",
-      "controller": "ctrl1",
+      "controller": "ctrl2",
       "camera": "cam1",
-      "params": "config/line.yaml"
+      "params": "config/line.yaml",
+      "note": "2026-12-09 시연 흐름에 맞춤: ㅗ 모양의 아래(가로) 벨트·롤러(원기둥). 아래 팔 arm2의 컨트롤러(ctrl2)와 아래 캠(cam1). 근거: arm_poses.json의 arm2/roller, calib-arm2-cam1-cyl.json"
     },
     "line2": {
       "namespace": "line2",
-      "controller": "ctrl2",
+      "controller": "ctrl1",
       "camera": "cam2",
-      "params": "config/line2.yaml"
+      "params": "config/line2.yaml",
+      "note": "2026-12-09 시연 흐름에 맞춤: ㅗ 모양의 위(세로) 벨트(원기둥 아닌 도형). 위 팔 arm1의 컨트롤러(ctrl1)와 위 캠(cam2)"
     }
   }
 }

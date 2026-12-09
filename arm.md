@@ -395,11 +395,18 @@ python3 calib_arm.py --arm arm2 --ros
 
 포트와 카메라를 열지 않고 컨트롤러 노드에서 팔 상태를, 라인의 `/blocks` 토픽에서 블럭 자리를 받는다. 카메라는 런치가 쥐고 있어 rqt 화면이 계속 나온다. 키는 위 "카메라 → 팔 보정"과 같다. `--ros` 없이는 지금처럼 포트를 직접 열어 셀과 같이 쓸 수 없다.
 
-`/blocks`는 그 팔 컨트롤러 라인의 카메라가 보낸 것이라, 보정 파일도 그 카메라 이름으로 정한다(지금 짝이면 arm2 → ctrl2 → line2 → cam2라 `calib-arm2-cam2.json`). `--camera`를 그와 다르게 주면 다른 카메라의 픽셀이 섞이니 이유를 찍고 1로 끝난다. arm2를 cam1로 보정하려면 먼저 라인 짝을 바꾼다(아래 "라인과 컨트롤러 짝").
+`/blocks`는 그 팔 컨트롤러 라인의 카메라가 보낸 것이라, 보정 파일도 그 카메라 이름으로 정한다(지금 짝이면 arm2 → ctrl2 → line1 → cam1이라 `calib-arm2-cam1[-부품].json`, arm1 → ctrl1 → line2 → cam2라 `calib-arm1-cam2[-부품].json`). `--camera`를 그와 다르게 주면 다른 카메라의 픽셀이 섞이니 이유를 찍고 1로 끝난다.
 
 ### 라인과 컨트롤러 짝
 
-`config/devices.json`의 `lines`가 라인과 컨트롤러·카메라를 잇는다. 지금 값은 `line1` = ctrl1 + cam1, `line2` = ctrl2 + cam2다. 시연 흐름은 `line1`(원기둥 롤러 벨트) = arm2의 컨트롤러 + cam1, `line2`(다각형 벨트) = arm1의 컨트롤러 + cam2다. 이 바꿈은 Lee 승인을 기다리고 있어 `devices.json`은 아직 그대로다. 컨트롤러 하나에 벨트 하나라 조종 도구의 벨트 키(`,` `.`)는 그 칸 팔의 컨트롤러로 간다.
+`config/devices.json`의 `lines`가 라인과 컨트롤러·카메라를 잇는다. 2026-12-09 시연 흐름에 맞춰 바꿨다.
+
+| 라인 | 벨트 (ㅗ 모양) | 컨트롤러 · 팔 | 카메라 |
+| --- | --- | --- | --- |
+| `line1` (namespace 없음) | 아래(가로) 벨트 · 롤러, 원기둥 | ctrl2 · arm2 (아래 팔, 나누는 팔) | cam1 (아래 캠: 모양 구분, 원기둥 회전 검사) |
+| `line2` (namespace `line2`) | 위(세로) 벨트, 원기둥이 아닌 도형 | ctrl1 · arm1 (위 팔) | cam2 (위 캠: 도형 상태 검사) |
+
+근거는 `config/arm_poses.json`의 `arm2/roller`(롤러 위 머플러 윗면에 컵을 댄 자리)와 `config/calib-arm2-cam1-cyl.json`(arm2·cam1 원기둥 보정)이다. arm2는 ctrl2 허브 자리(`…usb-0:3.4.1`)에 꽂힌 컨트롤러의 팔이라, 아래 팔 컨트롤러는 그 구멍에서 옮기지 않는다. `config/line.yaml`·`line2.yaml`의 벨트·카메라 값(axis, px_per_mm, center)은 1차 블럭 라인에서 잰 값이라, 새 배치에서 자동 정렬(`auto`)을 쓰기 전에 `calibrate_belt.py`로 다시 잰다. 컨트롤러 하나에 벨트 하나라 조종 도구의 벨트 키(`,` `.`)는 그 칸 팔의 컨트롤러로 간다.
 
 ### 실물로 확인할 것
 
