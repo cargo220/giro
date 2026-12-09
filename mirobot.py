@@ -11,6 +11,7 @@
 #   일시 정지 풀기 ~                           줄바꿈 없이 한 글자. 쌓인 명령이 바로 실행된다
 #   흡착          M3 S1000, 불기 M3 S500, 끄기 M3 S0
 #   직교 이동     M20 G90|G91 G00|G01 X Y Z A B C F    X Y Z는 mm, A B C는 끝단 회전(°)
+#   관절 이동     M21 G90|G91 G00|G01 X Y Z A B C F    X Y Z A B C가 관절 1~6 각도(°)
 #   7축(벨트)     M21 G91 G01 D F
 # 다기능 컨트롤러 USB(115200)로 붙은 팔은 접두어 없이 부른다. 이 셀의 USB 연결에서 "@주소"를 붙이면
 # E100 오류가 났다(arm.md). 컨트롤러가 둘이면 arms.json의 팔마다 controller(devices.json 이름)를 적는다.
@@ -37,6 +38,8 @@ STATUS_RE = re.compile(
     r",Cartesian coordinate\(XYZ RxRyRz\):" + ",".join([NUM] * 6) +
     r",Pump PWM:" + NUM + r",Valve PWM:" + NUM)
 PUMP = {"on": "M3 S1000", "blow": "M3 S500", "off": "M3 S0"}
+# 관절 이동(M21)에서 관절 1~6을 부르는 글자다. 공식 SDK의 writeangle과 같다.
+JOINT_AXES = ("X", "Y", "Z", "A", "B", "C")
 # 원점 복귀 전(Alarm), 일시 정지(Hold), 원점 복귀 중(Home)에는 이동을 보내지 않는다.
 BLOCKED = ("Alarm", "Hold", "Home")
 # 팔 설정 파일이 없을 때 쓰는 값. 접두어 없이 부르는 팔 하나다.
@@ -46,6 +49,8 @@ DEFAULT_CONFIG = {
     "arms": {"arm1": {"controller": "ctrl1", "address": None, "label": "벨트1 D축이 붙은 컨트롤러의 팔"}},
     "belt_arm": "arm1",
     "feed_mm_min": 2000,
+    # 관절 하나씩 움직일 때의 속도(°/min). 처음 쓰는 명령이라 느리게 둔다.
+    "joint_feed_deg_min": 600,
     "z_min_mm": None,
     "safe_z_mm": None,
 }
@@ -151,6 +156,10 @@ class Arm:
     def jog(self, dx=0.0, dy=0.0, dz=0.0, dc=0.0, feed=2000):
         # 상대 이동이다. A, B는 0으로 두어 흡착컵이 아래를 본 채로 움직인다.
         self.send("M20 G91 G01 X%.2f Y%.2f Z%.2f A0 B0 C%.2f F%d" % (dx, dy, dz, dc, feed))
+
+    def jog_joint(self, joint, deg, feed=600):
+        # 관절 하나(1~6)를 deg만큼 상대로 돌린다. 다른 관절은 그대로다.
+        self.send("M21 G91 G01 %s%.2f F%d" % (JOINT_AXES[joint - 1], deg, feed))
 
     def move_to(self, pose, feed=2000):
         self.send("M20 G90 G01 X%.2f Y%.2f Z%.2f A%.2f B%.2f C%.2f F%d" % (

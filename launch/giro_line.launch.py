@@ -3,6 +3,7 @@
 #   ros2 launch launch/giro_line.launch.py
 #   ros2 launch launch/giro_line.launch.py speed:=40 pause_sec:=1.5
 #   ros2 launch launch/giro_line.launch.py line:=line2     # 두 번째 벨트·카메라
+#   ros2 launch launch/giro_line.launch.py detect:=obj     # 블럭 대신 벨트보다 밝은 물건(camera-obj.py)
 # line은 config/devices.json의 lines 이름이다. 그 라인의 namespace, 컨트롤러, 카메라, 보정 파일을 쓴다.
 # line1은 namespace가 없어 토픽이 /blocks, /conveyor/... 그대로다. line2는 /line2/blocks처럼 앞에 붙는다.
 # 두 라인을 같이 돌리려면 터미널마다 하나씩 띄운다(giro_line.sh line:=line2).
@@ -65,6 +66,8 @@ def generate_launch_description():
                               description="카메라 중계 노드를 띄울지"),
         DeclareLaunchArgument("cam_port", default_value="",
                               description="OpenMV 포트(경로나 장치 이름). 비우면 라인의 카메라"),
+        DeclareLaunchArgument("detect", default_value="block",
+                              description="block: 다섯 색 블럭(camera-ros.py), obj: 벨트보다 밝은 물건(camera-obj.py)"),
         DeclareLaunchArgument("image_view", default_value="true",
                               description="rqt_image_view로 카메라 화면을 띄울지"),
         DeclareLaunchArgument("speed", default_value="40",
@@ -98,10 +101,15 @@ def line_actions(context):
                    ("pause_sec", LaunchConfiguration("pause_sec"))),
         output="screen",
     )
+    scripts = {"block": "camera-ros.py", "obj": "camera-obj.py"}
+    detect = arg("detect")
+    if detect not in scripts:
+        raise RuntimeError("detect는 block이나 obj다: %s" % detect)
     bridge = ExecuteProcess(
         name="block_bridge",
         cmd=script("block_bridge_node.py", ns,
-                   ("port", cam_port)),
+                   ("port", cam_port),
+                   ("script", str(ROOT / scripts[detect]))),
         output="screen",
         condition=IfCondition(LaunchConfiguration("camera")),
     )

@@ -11,6 +11,8 @@
 #   w s        X +/-                 a d   Y +/-
 #   r f        Z +/- (위·아래)        z c   끝단 회전 C +/-
 #   + -        한 칸 크기 바꾸기 1 → 5 → 10 → 20 (mm, °)
+#   j          관절 모드 켜고 끄기. 관절 모드에서는 1~6으로 관절을 고르고 w s로 그 관절을 +/- 돌린다
+#              관절로 움직일 때는 Z 하한(z_min_mm)을 미리 따지지 못한다. 작은 칸으로 보면서 움직인다
 #   p          흡착 켜고 끄기         b     불어서 놓기 (0.5초 불고 끈다)
 #   , .        벨트 -/+ 10 mm. - 가 카메라 쪽이다
 #   스페이스   지금 자리를 이름 붙여 저장       g  저장한 자리로 가기     l  저장한 자리 목록
@@ -64,6 +66,8 @@ KEY_HELP = (
     ("r f", "Z", "Z +/- (위·아래)"),
     ("z c", "회전", "끝단 회전 C +/-"),
     ("+ -", "칸", "한 칸 크기 1·5·10·20"),
+    ("j", "관절", "관절 모드 켜기/끄기"),
+    ("1~6 w s", "관절조작", "관절 모드: 관절 고르고 +/-"),
     ("p", "흡착", "흡착 켜기/끄기"),
     ("b", "놓기", "0.5초 불어서 놓기"),
     (", .", "벨트", "벨트 -/+10mm (- 카메라쪽)"),
@@ -108,11 +112,13 @@ class Teleop:
         self.check = None     # 보낸 명령이 상태에 반영됐는지 볼 것
         self.halted = False   # 컨트롤러가 명령을 쌓아 두는 답을 했다. 다시 띄울 때까지 보내지 않는다
         self.only = only      # 팔 하나만 연 칸이다. 다른 팔·벨트는 그 팔의 칸에서 다룬다
+        self.joint_mode = False   # j로 켠다. 켜져 있으면 1~6은 관절 고르기, w s는 그 관절 돌리기
+        self.joint = 1
 
     def poll(self):
         # 옆 칸이 t로 정한 안전 높이 같은 값을 반영하려고 설정을 다시 읽는다. 작은 파일이라 부담이 없다.
         fresh = mb.load_config()
-        for key in ("safe_z_mm", "z_min_mm", "feed_mm_min", "belt_arm"):
+        for key in ("safe_z_mm", "z_min_mm", "feed_mm_min", "joint_feed_deg_min", "belt_arm"):
             self.cfg[key] = fresh.get(key, self.cfg.get(key))
         self.status = self.arm.status()
         for line in self.arm.ctrl.pop_messages():
@@ -195,6 +201,43 @@ class Teleop:
         self.arm.jog(sx * self.step, sy * self.step, dz, sc * self.step, self.cfg["feed_mm_min"])
         axis = "XYZC"[[sx, sy, sz, sc].index(next(v for v in (sx, sy, sz, sc) if v))]
         self.sent("%s %s%g" % (axis, "+" if sx + sy + sz + sc > 0 else "-", self.step), "pose")
+
+    def jog_joint(self, sign):
+        """관절 모드에서 고른 관절을 한 칸(°) 돌린다. 끝점 Z를 미리 알 수 없어 z_min_mm은 보지 않는다."""
+        if self.stopped():
+            return
+        why = self.ready()
+        if why is not None:
+            if why:
+                self.term.say(why)
+            return
+        feed = self.cfg.get("joint_feed_deg_min") or mb.DEFAULT_CONFIG["joint_feed_deg_min"]
+        self.arm.jog_joint(self.joint, sign * self.step, feed)
+        self.sent("J%d %s%g°" % (self.joint, "+" if sign > 0 else "-", self.step), "joints")
+
+    def joint_key(self, key):
+        """관절 모드의 키. 처리했으면 True."""
+        if key in ("w", "s"):
+            self.jog_joint(1 if key == "w" else -1)
+        elif key in JOG:
+            self.term.say("관절 모드다. 1~6으로 관절을 고르고 w s로 돌린다. 직교 이동은 j로 돌아간다")
+        elif key.isdigit():
+            if 1 <= int(key) <= 6:
+                self.joint = int(key)
+                self.term.say("J%d를 고름. w +, s -" % self.joint)
+            else:
+                self.term.say("관절은 1~6이다")
+        else:
+            return False
+        return True
+
+    def toggle_joint_mode(self):
+        self.joint_mode = not self.joint_mode
+        if self.joint_mode:
+            self.term.say("관절 모드: 1~6 관절 고르기, w s로 +/- 돌리기, + - 한 칸(°). Z 하한은 미리 따지지 못하니"
+                          " 작은 칸으로 보면서 돌린다. j로 직교 모드")
+        else:
+            self.term.say("직교 모드: w s a d r f z c로 X Y Z C")
 
     def home_blocked(self):
         """원점 복귀를 보내면 안 되면 이유. Alarm은 원점 복귀로 푸는 것이라 막지 않는다.
@@ -343,7 +386,11 @@ class Teleop:
                 # 풀리면 상태가 Hold에서 바뀐다. 1.5초 뒤에도 Hold면 알린다.
                 self.sent("일시 정지 풀기", "state")
             return True
-        if key in JOG:
+        if key == "j":
+            self.toggle_joint_mode()
+        elif self.joint_mode and self.joint_key(key):
+            pass
+        elif key in JOG:
             self.jog(key)
         elif key in ("+", "="):
             self.step = STEPS[min(STEPS.index(self.step) + 1, len(STEPS) - 1)]
@@ -396,21 +443,29 @@ class Teleop:
             return False
         return True
 
+    def arm_text(self):
+        """상태 줄의 팔 부분. 관절 모드면 관절 각도를, 아니면 직교 좌표를 보인다."""
+        if self.status is None:
+            return "답없음"
+        return compact_joints(self.status, self.joint) if self.joint_mode else compact(self.status)
+
     def status_line(self):
         if shutil.get_terminal_size().columns < 70:
             return self.short_status()
         safe = self.cfg.get("safe_z_mm")
         head = "%s | " % self.arm.name
-        tail = " | 칸 %g | 안전 Z %s" % (self.step, "-" if safe is None else "%g" % safe)
+        tail = " | 칸 %g%s | 안전 Z %s" % (self.step, "°" if self.joint_mode else "", "-" if safe is None else "%g" % safe)
         if self.halted:
             tail += " | 명령 막음(전원 껐다 켜기)"
         if self.status is None:
             return head + "답 없음" + tail
+        if self.joint_mode:
+            return head + "관절 " + self.arm_text() + tail
         return head + mb.describe(self.status) + tail
 
     def short_status(self):
         """좁은 칸(두 팔을 나란히 띄울 때)의 상태 줄."""
-        text = "%s %s 칸%g" % (self.arm.name, "답없음" if self.status is None else compact(self.status), self.step)
+        text = "%s %s 칸%g" % (self.arm.name, self.arm_text(), self.step)
         if self.halted:
             text += " 명령막음"
         return text
@@ -431,6 +486,17 @@ def compact(status):
     p = status["pose"]
     return "%s X%.1f Y%.1f Z%.1f C%.0f 흡착%s" % (
         status["state"], p["x"], p["y"], p["z"], p["c"], "켬" if status["pump"] else "끔")
+
+
+def compact_joints(status, selected):
+    """관절 모드 상태. 고른 관절은 [ ]로 감싼다. 관절로 움직이면 Z가 같이 바뀌어 Z도 보인다."""
+    j = status["joints"]
+    parts = []
+    for i in range(1, 7):
+        text = "J%d %.1f" % (i, j["J%d" % i])
+        parts.append("[%s]" % text if i == selected else text)
+    return "%s %s Z%.1f 흡착%s" % (status["state"], " ".join(parts), status["pose"]["z"],
+                                 "켬" if status["pump"] else "끔")
 
 
 def print_keys():
