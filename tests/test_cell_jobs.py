@@ -73,6 +73,39 @@ class PlanJobTest(unittest.TestCase):
         with self.assertRaises(cj.JobRejected):
             cj.plan_job({"op": "move", "name": "rework"}, None, S, POSES, None, "line1")   # 답 없음
 
+    def test_heights_above_safe_z(self):
+        pick = {"op": "pick_place", "pick": {"x": 230.0, "y": 10.0, "z": 55.0}, "place": {"name": "rework"}}
+        high = dict(HERE, pose=dict(HERE["pose"], z=200.0))
+        steps = cj.plan_job(pick, high, S, POSES, CALIB, "line1")
+        self.assertEqual(steps[0][1]["z"], 200.0)                # 지금이 더 높으면 내려가지 않고 그 높이에서 간다
+        # 목표가 safe보다 높으면 옆으로는 목표 높이에서 옮긴다
+        poses = {"top": {"pose": dict(POSES["rework"]["pose"], z=180.0)}}
+        steps = cj.plan_job({"op": "move", "name": "top"}, HERE, S, poses, None, "line1")
+        self.assertEqual([st[1]["z"] for st in steps], [150.0, 180.0, 180.0])
+        steps = cj.plan_job({"op": "move", "name": "top"}, high, S, poses, None, "line1")
+        self.assertEqual([st[1]["z"] for st in steps], [200.0, 180.0, 180.0])
+        steps = cj.plan_job(dict(pick, place={"name": "top"}), HERE, S, poses, CALIB, "line1")
+        z = [st[1]["z"] for st in steps if st[0] == "move"]
+        self.assertEqual(z, [150.0, 150.0, 75.0, 55.0, 150.0, 180.0, 200.0, 180.0, 180.0])
+
+    def test_malformed_commands_are_rejected(self):
+        good = {"x": 230.0, "y": 10.0, "z": 55.0}
+        cases = [
+            {"op": "pick_place", "place": {"name": "rework"}},
+            {"op": "pick_place", "pick": {"x": 230.0, "y": 10.0}, "place": {"name": "rework"}},
+            {"op": "pick_place", "pick": dict(good, x="abc"), "place": {"name": "rework"}},
+            {"op": "pick_place", "pick": good},
+            {"op": "move"},
+            {"op": "move", "pose": {"x": 200.0}},
+            {"op": "jog_joint", "joint": 2},
+            {"op": "jog", "dx": "abc"},
+            {"op": "jog_joint", "joint": "x", "deg": 1.0},
+            {"op": "jog_joint", "joint": 2, "deg": None},
+        ]
+        for cmd in cases:
+            with self.assertRaises(cj.JobRejected, msg=str(cmd)):
+                cj.plan_job(cmd, HERE, S, POSES, CALIB, "line1")
+
 
 class SettingsTest(unittest.TestCase):
     def test_defaults_and_arm_override(self):

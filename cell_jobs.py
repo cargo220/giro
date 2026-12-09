@@ -97,8 +97,10 @@ def _lift_over(status, s, pose, feed):
     _check_z(s, pose["z"], "목표")
     _check_z(s, safe, "안전 높이")
     now = status["pose"]
-    return [("move", _full_pose(now["x"], now["y"], safe, now["c"]), feed),
-            ("move", dict(pose, z=safe), feed),
+    first = max(safe, now["z"])         # 지금 높이가 안전 높이보다 높으면 내려가지 않는다
+    travel = max(safe, pose["z"])       # 목표가 더 높으면 옆으로는 그 높이에서 옮긴다
+    return [("move", _full_pose(now["x"], now["y"], first, now["c"]), feed),
+            ("move", dict(pose, z=travel), feed),
             ("move", dict(pose), feed)]
 
 
@@ -127,22 +129,33 @@ def _plan_pick_place(cmd, status, s, poses, calib, own_line):
         _check_z(s, pose["z"], what)
     _check_z(s, safe, "안전 높이")
     now = status["pose"]
+    first = max(safe, now["z"])
+    pick_up = max(safe, pick["z"])
+    place_up = max(safe, place["z"])
     steps = _holds([pick_belt, place_belt], own_line)
-    steps += [("move", _full_pose(now["x"], now["y"], safe, now["c"]), fast),
-              ("move", dict(pick, z=safe), fast),
+    steps += [("move", _full_pose(now["x"], now["y"], first, now["c"]), fast),
+              ("move", dict(pick, z=pick_up), fast),
               ("move", dict(pick, z=pick["z"] + up), fast),
               ("move", dict(pick), slow),
               ("pump", "on"), ("sleep", s["grip_wait_sec"]),
-              ("move", dict(pick, z=safe), fast),
-              ("move", dict(place, z=safe), fast),
+              ("move", dict(pick, z=pick_up), fast),
+              ("move", dict(place, z=place_up), fast),
               ("move", dict(place, z=place["z"] + up), fast),
               ("move", dict(place), slow),
               ("pump", "blow"), ("sleep", s["grip_wait_sec"]), ("pump", "off"),
-              ("move", dict(place, z=safe), fast)]
+              ("move", dict(place, z=place_up), fast)]
     return steps
 
 
 def plan_job(cmd, status, s, poses, calib, own_line):
+    # /armN/cmd는 바깥 입력이라 형식이 틀려도 JobRejected로만 알린다.
+    try:
+        return _plan(cmd, status, s, poses, calib, own_line)
+    except (KeyError, TypeError, ValueError, AttributeError) as exc:
+        raise JobRejected("명령 형식이 맞지 않는다: %s %s" % (type(exc).__name__, exc)) from exc
+
+
+def _plan(cmd, status, s, poses, calib, own_line):
     op = cmd.get("op")
     if op not in ("jog", "jog_joint", "move", "pump", "pick_place", "home", "resume"):
         raise JobRejected("모르는 명령 '%s'" % op)
