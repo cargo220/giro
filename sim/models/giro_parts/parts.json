@@ -1,0 +1,294 @@
+{
+  "M1_round_straight": {
+    "source": "M1_round_straight.SLDPRT",
+    "shape": "round",
+    "size": [
+      0.036,
+      0.09,
+      0.036
+    ],
+    "mass": 0.03,
+    "faces": 30,
+    "triangles": 1230,
+    "rotation": [
+      [
+        -1,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        1
+      ],
+      [
+        0,
+        1,
+        0
+      ]
+    ],
+    "offset": [
+      -0.0,
+      -0.045,
+      -0.0
+    ]
+  },
+  "M2_round_conecap": {
+    "source": "M2_round_conecap.SLDPRT",
+    "shape": "round",
+    "size": [
+      0.036,
+      0.088,
+      0.036
+    ],
+    "mass": 0.03,
+    "faces": 30,
+    "triangles": 1222,
+    "rotation": [
+      [
+        -1,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        1
+      ],
+      [
+        0,
+        1,
+        0
+      ]
+    ],
+    "offset": [
+      -0.0,
+      -0.044,
+      -0.0
+    ]
+  },
+  "M3_round_angledcap": {
+    "source": "M3_round_angledcap.SLDPRT",
+    "shape": "round",
+    "size": [
+      0.036,
+      0.09105,
+      0.036
+    ],
+    "mass": 0.03,
+    "faces": 30,
+    "triangles": 1392,
+    "rotation": [
+      [
+        -1,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        1
+      ],
+      [
+        0,
+        1,
+        0
+      ]
+    ],
+    "offset": [
+      -0.0,
+      -0.045524,
+      -0.0
+    ]
+  },
+  "NG_2_middle_R_dent1.0": {
+    "source": "NG_2_middle_R_dent1.0.SLDPRT",
+    "shape": "panel",
+    "size": [
+      0.086,
+      0.03777,
+      0.01248
+    ],
+    "mass": 0.005,
+    "faces": 58,
+    "triangles": 12272,
+    "rotation": [
+      [
+        1,
+        0,
+        0
+      ],
+      [
+        0,
+        1,
+        0
+      ],
+      [
+        0,
+        0,
+        1
+      ]
+    ],
+    "offset": [
+      0.001873,
+      -0.002791,
+      -0.006239
+    ],
+    "defect": {
+      "type": "dent",
+      "size": 1.0
+    }
+  },
+  "NG_3_under_L_dent0.5": {
+    "source": "NG_3_under_L_dent0.5.SLDPRT",
+    "shape": "panel",
+    "size": [
+      0.0861,
+      0.03682,
+      0.01114
+    ],
+    "mass": 0.005,
+    "faces": 62,
+    "triangles": 8112,
+    "rotation": [
+      [
+        1,
+        0,
+        0
+      ],
+      [
+        0,
+        1,
+        0
+      ],
+      [
+        0,
+        0,
+        1
+      ]
+    ],
+    "offset": [
+      0.010561,
+      0.003488,
+      -0.005568
+    ],
+    "defect": {
+      "type": "dent",
+      "size": 0.5
+    }
+  },
+  "NG_4_tank_dent2.0": {
+    "source": "NG_4_tank_dent2.0.SLDPRT",
+    "shape": "panel",
+    "size": [
+      0.07205,
+      0.05781,
+      0.01217
+    ],
+    "mass": 0.005,
+    "faces": 68,
+    "triangles": 7592,
+    "rotation": [
+      [
+        1,
+        0,
+        0
+      ],
+      [
+        0,
+        1,
+        0
+      ],
+      [
+        0,
+        0,
+        1
+      ]
+    ],
+    "offset": [
+      -0.00023,
+      0.0019,
+      -0.006083
+    ],
+    "defect": {
+      "type": "dent",
+      "size": 2.0
+    }
+  },
+  "NG_5_rear_warp1.5": {
+    "source": "NG_5_rear_warp1.5.SLDPRT",
+    "shape": "panel",
+    "size": [
+      0.07825,
+      0.0556,
+      0.01151
+    ],
+    "mass": 0.005,
+    "faces": 76,
+    "triangles": 9332,
+    "rotation": [
+      [
+        1,
+        0,
+        0
+      ],
+      [
+        0,
+        1,
+        0
+      ],
+      [
+        0,
+        0,
+        1
+      ]
+    ],
+    "offset": [
+      0.003201,
+      1e-06,
+      -0.005751
+    ],
+    "defect": {
+      "type": "warp",
+      "size": 1.5
+    }
+  },
+  "NG_M1_dent1.0": {
+    "source": "NG_M1_dent1.0.SLDPRT",
+    "shape": "round",
+    "size": [
+      0.036,
+      0.09,
+      0.036
+    ],
+    "mass": 0.03,
+    "faces": 47,
+    "triangles": 1726,
+    "rotation": [
+      [
+        -1,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        1
+      ],
+      [
+        0,
+        1,
+        0
+      ]
+    ],
+    "offset": [
+      -0.0,
+      -0.045,
+      -0.0
+    ],
+    "defect": {
+      "type": "dent",
+      "size": 1.0
+    }
+  }
+}

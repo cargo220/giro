@@ -7,6 +7,10 @@
      조립 좌표 a → 모델 좌표 = M·(a − c0), M은 (x, y, z) → (z, x, y), c0 = (55.85, 12.5, 4.75) mm.
      그래서 메시마다 자세 rpy (π/2, 0, π/2)와 −M·(링크 원점의 조립 좌표)를 준다.
 
+     머플러 메시만은 시편 부품 폴더(sim/models/giro_parts)의 것을 쓴다. 부품 좌표계는 축이 y이고 원점이 범위 가운데라,
+     조립 파일 자리와 맞추려면 y로 2 mm만 옮기면 된다. launch는 muffler 값에 따라 이 파일의 M1_round_straight를
+     다른 머플러(M2·M3·NG_M1 …) 이름으로 바꿔 넣는다.
+
      치수(조립 파일 기준): 브래킷 안쪽 간격 97.2 mm, 롤러 지름 15 mm·축 간격 31 mm,
      머플러 지름 36 mm·길이 86 mm(끝 돌기 4 mm 빼고). 머플러는 속이 빈 관이라 부피 약 21 cm³.
 
@@ -110,8 +114,8 @@
         <inertia><ixx>2.3e-5</ixx><iyy>8.6e-6</iyy><izz>2.3e-5</izz></inertia>
       </inertial>
       <visual name="v">
-        <pose>-0.00475 -0.048 -0.04025 1.5708 0 1.5708</pose>
-        <geometry><mesh><uri>model://roller_station/meshes/M1_round_straight-1.stl</uri></mesh></geometry>
+        <pose>0 0.002 0 0 0 0</pose>
+        <geometry><mesh><uri>model://giro_parts/meshes/M1_round_straight.stl</uri></mesh></geometry>
         <material><ambient>0.1 0.2 0.5 1</ambient><diffuse>0.18 0.43 0.82 1</diffuse><specular>0.9 0.9 0.9 1</specular></material>
       </visual>
       <collision name="c">

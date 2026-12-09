@@ -46,6 +46,11 @@ roller_station:     # 머플러 롤러 스테이션(sim/models/roller_station). 
   y: 0.0
   yaw: 0            # 0이면 롤러 축이 벨트 폭 방향(y)
   measured: false
+  muffler: M1_round_straight   # 롤러에 얹을 머플러. sim/models/giro_parts/parts.json의 round 부품. launch의 muffler:=로도 바꾼다
+
+specimens:          # 벨트 위에 올릴 시편. name은 parts.json의 부품 이름, x·y는 원점에서 시편 가운데까지, yaw는 도
+  - {name: NG_4_tank_dent2.0, x: 0.20, y: 0.0, yaw: 0}
+  - {name: M2_round_conecap, x: -0.20, y: 0.0, yaw: 0}
 
 tool:               # 흡착컵(박스 표기 WM-AC1002). 6축 끝판 아랫면에서 컵 끝까지
   length: 0.0155    # 자로 잰 15~16 mm의 가운데(2026-12-03). 컨트롤러에 잡힌 도구 길이 35 mm와 다르다(sim.md)

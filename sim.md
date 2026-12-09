@@ -1,6 +1,6 @@
 # 셀 시뮬레이션 (Gazebo)
 
-giro 실습 셀을 Gazebo로 띄운다. 테이블, 벨트, OpenMV 카메라, 흡착컵을 단 Mirobot 두 대, 머플러 롤러 스테이션이 들어 있다. 치수는 모두 `sim/config/cell.yaml` 한 파일에 있고, 지금은 임시값이다. 팀 실측이 나오면 그 파일만 고친다.
+giro 실습 셀을 Gazebo로 띄운다. 테이블, 벨트, OpenMV 카메라, 흡착컵을 단 Mirobot 두 대, 머플러 롤러 스테이션, 벨트 위 시편(2차 시연 머플러·카울 패널)이 들어 있다. 치수는 모두 `sim/config/cell.yaml` 한 파일에 있고, 지금은 임시값이다. 팀 실측이 나오면 그 파일만 고친다.
 
 ## 띄우기
 
@@ -8,6 +8,7 @@ giro 실습 셀을 Gazebo로 띄운다. 테이블, 벨트, OpenMV 카메라, 흡
 ./sim.sh                        # Gazebo 화면과 함께
 ./sim.sh rviz:=true             # RViz로 관절·좌표와 카메라 화면도 본다
 ./sim.sh gui:=false             # 화면 없이 물리만
+./sim.sh muffler:=NG_M1_dent1.0 # 롤러에 결함 머플러를 얹는다(기본은 cell.yaml의 roller_station.muffler)
 ```
 
 처음에는 `sim.sh`가 WLKATA 공식 Mirobot 메시(약 9 MB)를 `sim/mirobot/meshes/`에 받는다. 직접 받으려면 `./sim/fetch_mirobot.sh`를 실행한다. 메시는 git에 넣지 않는다.
@@ -38,9 +39,11 @@ ros2 topic pub --once /sim/roller/cmd_vel std_msgs/msg/Float64 "{data: 3.0}"   #
 | `sim/urdf/cell.urdf.xacro` | 셀 모델. 테이블·벨트·카메라를 만들고 팔 두 대를 cell.yaml 자리에 놓는다 |
 | `sim/urdf/mirobot.xacro` | Mirobot 한 대. WLKATA 공식 URDF(Apache-2.0)를 옮기고 끝판·흡착컵을 더했다 |
 | `sim/config/controllers.yaml` | ros2_control. 팔마다 관절 궤적 컨트롤러 하나 |
-| `sim/worlds/giro_cell.sdf` | 조명, 바닥, 시험용 카울 조각 |
+| `sim/worlds/giro_cell.sdf` | 조명, 바닥 |
 | `sim/models/roller_station/` | 머플러 롤러 스테이션. 브래킷 두 개, 도는 롤러 두 개, 롤러 위 머플러 시편 |
+| `sim/models/giro_parts/` | 2차 시연 시편 메시(`meshes/`)와 부품 표(`parts.json`) |
 | `sim/cad/sldasm_mesh.py` | SolidWorks 조립 파일에서 부품별 STL을 꺼내는 도구 |
+| `sim/cad/sldprt_mesh.py` | SolidWorks 파트 파일에서 시편 STL과 부품 표를 꺼내는 도구 |
 | `sim/sim_move.py` | 관절 각도로 팔을 움직이는 시험 도구 |
 
 - **Gazebo 버전**: Gazebo Fortress(Gazebo Sim 6)를 쓴다. ROS 2 Humble 짝이고, 이 PC에 `ros_gz`와 `gz_ros2_control`이 이미 깔려 있다. Gazebo Classic 11도 깔려 있지만 지원이 끝난 판이라 쓰지 않는다.
@@ -66,8 +69,38 @@ ros2 topic pub --once /sim/roller/cmd_vel std_msgs/msg/Float64 "{data: 3.0}"   #
   | 롤러 두 개 | 지름 15 mm, 축 간격 31 mm, 축 끝 포함 길이 138.5 mm |
   | 머플러 시편 | 지름 36 mm, 길이 86 mm + 끝 돌기 4 mm, 속이 빈 관(부피 약 21 cm³) |
 
+- **머플러 바꿔 끼우기**: 머플러 메시는 시편 폴더(`sim/models/giro_parts`)의 것을 쓴다. launch가 `roller_station.muffler`(또는 `muffler:=`)에 적힌 머플러로 바꿔 넣는다. 충돌 모양(캡슐)은 그대로라, 길이가 88~91 mm로 달라도 물리는 같다.
 - **놓는 자리**: 롤러 아랫면이 벨트 윗면에 닿고 롤러 축이 벨트 폭 방향이 되게 놓는다. 실물도 롤러 아랫면이 벨트1 윗면에 닿아 벨트가 롤러를 돌린다(2026-12-09 확인). 자리는 `cell.yaml`의 `roller_station`이고, 지금은 카메라 바로 아래(임시값)다.
 - **물리**: 롤러는 Gazebo 관절 속도 제어로 돌고, 머플러는 관절 없이 얹혀 마찰로 돈다. 브래킷 안쪽 면에 판을 두어 머플러가 축 방향으로 빠지지 않는다. 롤러·머플러의 충돌 모양은 끝이 반구인 캡슐이다. Fortress의 기본 충돌 검사는 원기둥끼리의 충돌을 못 해서, 원기둥으로 두면 머플러가 롤러를 뚫고 벨트까지 내려간다.
+
+## 시편
+
+팀이 보낸 2차 시연 부품 파트 파일(`.SLDPRT`)을 쓴다. 이름이 `NG_`로 시작하면 결함품이고, 이름 끝 숫자가 결함 크기다(dent 찍힘, warp 휨. 팀 표기라 아마 mm).
+
+- **메시를 꺼낸 방법**: 파트 파일의 `Contents/DisplayLists` 구역에 조립 파일과 같은 면 분할 블록이 들어 있다. `sim/cad/sldprt_mesh.py`가 그것을 꺼내 벨트에 놓기 좋게 돌리고, 범위 가운데를 원점으로 옮겨 STL로 쓴다. 머플러는 축을 y로, 카울 패널은 얇은 쪽을 z로 둔다. 패널은 가운데가 둘레보다 높은 쪽(볼록한 바깥 면)이 위다. 부품을 더 받으면 같은 명령으로 더한다.
+
+  ```
+  python3 sim/cad/sldprt_mesh.py ~/Downloads/*.SLDPRT --out sim/models/giro_parts
+  ```
+
+- **부품** (2026-12-10에 받은 것):
+
+  | 부품 | 모양 | 크기 (mm) | 결함 |
+  | --- | --- | --- | --- |
+  | `M1_round_straight` | 머플러 | 36 × 90 × 36 | |
+  | `M2_round_conecap` (원뿔 마개) | 머플러 | 36 × 88 × 36 | |
+  | `M3_round_angledcap` (비스듬한 마개) | 머플러 | 36 × 91 × 36 | |
+  | `NG_M1_dent1.0` | 머플러 | 36 × 90 × 36 | 옆면 찍힘 1.0. M1과 메시로 빼 보니 최대 깊이 0.96 mm, 축 방향 24 mm 자리, 0.1 mm 넘게 들어간 범위 11 × 8 mm |
+  | `NG_2_middle_R_dent1.0` | 카울 패널 | 86 × 37.8 × 12.5 | 찍힘 1.0 |
+  | `NG_3_under_L_dent0.5` | 카울 패널 | 86.1 × 36.8 × 11.1 | 찍힘 0.5 |
+  | `NG_4_tank_dent2.0` | 카울 패널 | 72 × 57.8 × 12.2 | 찍힘 2.0 |
+  | `NG_5_rear_warp1.5` | 카울 패널 | 78.2 × 55.6 × 11.5 | 휨 1.5 |
+
+  정상 카울 패널(1_upper, 2_middle_L/R, 3_under_L/R, 4_tank, 5_rear, 6_fender)의 파트 파일은 아직 없다. 부품 시트 그림에만 있다. 그래서 카울 결함은 아직 정상품과 빼 보지 못했다.
+  NG_M1은 겉의 찍힘 말고도 축 방향 15~35 mm 구간의 속 구조가 M1과 달라 부피가 2.4 cm³ 크다. 겉에서는 안 보여 카메라 검사와는 상관없다.
+- **놓기**: `cell.yaml`의 `specimens`에 이름과 자리(x, y, yaw)를 적으면 launch가 벨트 위에 떨어뜨린다. 같은 부품을 여러 번 적어도 된다.
+- **물리**: 머플러는 원기둥, 패널은 범위 상자로 부딪힌다. 머플러를 캡슐로 두면 캡슐과 벨트(상자)의 충돌에서 반지름이 빠져 가운데가 벨트 윗면까지 묻힌다. 질량은 3D 프린트로 보고 어림한 값(머플러 30 g, 패널 5 g)이다.
+- **색**: 결함품도 정상품과 같은 색이다. 실물 색은 아직 모른다.
 
 ## 좌표
 
@@ -98,7 +131,7 @@ ros2 topic pub --once /sim/roller/cmd_vel std_msgs/msg/Float64 "{data: 3.0}"   #
 | 흡착컵 | 6축 끝판에서 컵 끝까지 길이, 컵 지름의 절반 | `tool.length`, `tool.radius` |
 | 테이블 | 크기, 원점에서 테이블 가운데까지 | `table.*` |
 
-다음 단계에 쓸 값도 같이 재 두면 좋다. 링 조명(지름, 벨트 윗면에서 높이), 재작업 구역과 출고 대기 구역(자리와 크기), 카울·머플러 시편 크기다. 아직 `cell.yaml`에 칸이 없으니 따로 적어 둔다.
+다음 단계에 쓸 값도 같이 재 두면 좋다. 링 조명(지름, 벨트 윗면에서 높이), 재작업 구역과 출고 대기 구역(자리와 크기), 시편의 실제 무게와 색이다. 아직 `cell.yaml`에 칸이 없으니 따로 적어 둔다.
 
 ## 확인한 것 (2026-12-03, 임시 치수)
 
@@ -117,6 +150,15 @@ ros2 topic pub --once /sim/roller/cmd_vel std_msgs/msg/Float64 "{data: 3.0}"   #
 - **얹힘**: 머플러가 두 롤러 위에 얹혀 멈춘다. 머플러 중심이 롤러 축보다 20.25 mm 높아, 조립 파일의 자리와 같다.
 - **회전**: 롤러를 3 rad/s로 돌리자 머플러가 반대 방향으로 돌았다. 측정한 속도는 약 1.25~1.4 rad/s다. 미끄럼 없을 때 계산값은 3 × 7.5 / 18 = 1.25 rad/s다. 위치는 축 방향으로 0.1 mm 안에서 그대로였다.
 - **카메라**: 시뮬레이션 카메라 화면에 롤러와 머플러가 보인다.
+
+## 확인한 것 (2026-12-10, 시편)
+
+화면 없이 `muffler:=NG_M1_dent1.0`으로 띄워 확인했다.
+
+- **메시**: 꺼낸 부품 여덟 개의 크기가 부품 시트의 위에서 본 크기와 맞는다. 새 M1 메시를 y로 2 mm 옮기면 옛 롤러 스테이션 머플러 메시와 모든 점이 겹친다.
+- **놓임**: `NG_4_tank_dent2.0`은 가운데가 벨트 윗면에서 6.1 mm(반 높이), `M2_round_conecap`은 18.0 mm(반지름)에서 멈춘다. 롤러 위 머플러(`NG_M1`)도 전과 같은 높이(롤러 축보다 20.25 mm 위)에 얹힌다.
+- **카메라**: 위 카메라 화면에 롤러 위 결함 머플러가 보이고, 비스듬한 확인용 카메라에 벨트 위 두 시편과 스테이션이 보인다.
+- **잘못된 이름**: `muffler:=`에 머플러가 아닌 부품을 주면 Gazebo를 띄우기 전에 멈춘다.
 
 ## 아직 없는 것
 
