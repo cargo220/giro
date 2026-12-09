@@ -11,13 +11,23 @@
 #   python3 capture_dataset.py --part P003 --kind dent --depth 0.6 --width 10
 #   python3 capture_dataset.py --part C001 --auto 0.5 --count 40   # 0.5초마다 저장. 벨트로 훑을 때
 #   python3 capture_dataset.py --part M001 --camera cam2           # 두 번째 카메라. 장비 기록은 rig-cam2.json
+#   python3 capture_dataset.py --part M001 --turn 15               # 롤러 위 머플러를 15°씩 돌리며 한 바퀴(24장). t로 시작
 #
 # 키 (터미널에서. --view면 창에서도 받는다)
 #   스페이스, s  다음 프레임 저장       a  자동 저장 켜고 끄기
 #   k            결함 종류 바꾸기 none → dent → scratch → stain → uneven
 #   d  w  l      깊이·폭·길이(mm) 입력  g  각도(°) 입력, [ ]는 한 칸씩
 #   p            부품 바꾸기             n  메모 입력
+#   t            회전 촬영 시작·멈춤(--turn으로 띄웠을 때)
 #   x            값 모두 지우기          h  도움말   q  끝
+#
+# 회전 촬영(--turn)
+#   롤러 아랫면이 벨트에 닿아 있어, 벨트를 옮기면 롤러 위 원기둥이 돈다(roller_kinematics.py).
+#   한 칸을 찍으면 벨트를 그 각도만큼 옮기고, 벨트가 선 뒤 --settle초 기다렸다가 다음 칸을 찍는다.
+#   각도는 label의 angle_deg에, 그때의 벨트 D축 위치는 belt_mm에 남는다. 한 바퀴를 다 찍으면 멈춘다.
+#   함몰은 반사 띠 아래를 지날 때만 보인다. NG_M1 함몰(둘레 약 8 mm)은 원기둥 각도로 약 25°라 15° 안쪽으로 찍는다.
+#   벨트 컨트롤러는 config/roller.json의 line이 쓰는 컨트롤러다(line1이면 ctrl2). 원점 복귀를 마친 뒤 실행한다.
+#   팔은 움직이지 않고 벨트만 옮긴다. 라인·조종 도구(arm.sh)가 그 컨트롤러 포트를 쓰고 있으면 열지 못한다.
 #
 # 파일 이름에 그때의 값이 들어간다. 같은 값은 프레임 기록 JSON의 label에도 남는다.
 #   부품_번호_종류[_d깊이][_w폭][_l길이][_a각도]_e노출     예: P003_000012_dent_d0.6_w10_e7500.png
@@ -54,7 +64,11 @@ KINDS = ("none",) + DEFECT_KINDS
 # 파일 이름에 넣는 값과 그 앞글자
 NAME_CODES = (("depth_mm", "d"), ("width_mm", "w"), ("length_mm", "l"), ("angle_deg", "a"))
 HELP = ("스페이스 저장  a 자동  k 종류  d 깊이  w 폭  l 길이  g 각도  [ ] 각도±  "
-        "p 부품  n 메모  x 지움  h 도움말  q 끝")
+        "p 부품  n 메모  t 회전  x 지움  h 도움말  q 끝")
+# 벨트가 이동을 받지 않는 상태. conveyor.ExboxConveyor.move()가 소문자로 돌려준다.
+BELT_STATES = {"alarm": "원점 복귀 전(Alarm)", "hold": "일시 정지(Hold)", "home": "원점 복귀 중(Home)"}
+# 벨트가 이만큼(초) + 예상 시간의 세 배 안에 서지 않으면 회전 촬영을 멈춘다.
+BELT_TIMEOUT = 3.0
 
 
 class FrameParser:
@@ -245,6 +259,64 @@ class Headless:
         return None
 
 
+class Turner:
+    """롤러 위 원기둥을 벨트로 한 칸씩 돌리며 찍게 한다.
+    한 칸을 다 찍으면(shot_done) 벨트를 옮기고, 벨트가 선 뒤 settle초가 지나면 poll()이 "ready"를 돌려준다.
+    벨트는 conveyor.ExboxConveyor처럼 move(mm), moving, position을 가진 것이면 된다."""
+
+    def __init__(self, belt, step_deg, belt_mm, settle, feed_mm_min):
+        self.belt = belt
+        self.step_deg = step_deg
+        self.belt_mm = belt_mm            # 한 칸에 옮기는 벨트 거리(부호 포함)
+        self.shots = max(1, int(round(360.0 / abs(step_deg))))
+        self.settle = settle
+        self.move_sec = abs(belt_mm) / feed_mm_min * 60.0
+        self.on = False
+        self.taken = 0
+        self.waiting_belt = False
+        self.deadline = None
+        self.ready_at = None
+
+    def start(self, now):
+        self.on, self.taken, self.waiting_belt, self.ready_at = True, 0, False, now
+
+    def stop(self):
+        self.on, self.waiting_belt, self.ready_at = False, False, None
+
+    def poll(self, now):
+        """"ready"(다음 칸을 찍을 때), "wait", "timeout"(벨트가 서지 않음) 가운데 하나."""
+        if not self.on:
+            return "wait"
+        if self.waiting_belt:
+            if self.belt.moving:
+                if now > self.deadline:
+                    self.stop()
+                    return "timeout"
+                return "wait"
+            # 벨트가 서도 롤러 위 원기둥은 잠깐 흔들린다. 그만큼 기다렸다 찍는다.
+            self.waiting_belt = False
+            self.ready_at = now + self.settle
+        return "ready" if self.ready_at is not None and now >= self.ready_at else "wait"
+
+    def taking(self):
+        """다음 칸 저장을 걸었다. 그 칸을 다 찍을 때까지 다시 "ready"를 내지 않는다."""
+        self.ready_at = None
+
+    def shot_done(self, now):
+        """한 칸을 다 찍었다. (벨트를 옮겼는지, 알릴 말)을 돌려준다."""
+        self.taken += 1
+        if self.taken >= self.shots:
+            self.stop()
+            return False, "회전 촬영 끝: 한 바퀴 %d칸을 찍었다" % self.shots
+        answer = self.belt.move(self.belt_mm)
+        if answer != "ok":
+            self.stop()
+            return False, "벨트가 %s라 옮기지 못해 회전 촬영을 멈춘다" % BELT_STATES.get(answer, answer)
+        self.waiting_belt = True
+        self.deadline = now + BELT_TIMEOUT + 3.0 * self.move_sec
+        return True, None
+
+
 class Capture:
     def __init__(self, args, term, rig, rgb_gain, fw):
         self.args = args
@@ -265,18 +337,65 @@ class Capture:
         self.saved = 0
         self.wb_ok = True
         self.arrivals = []
+        self.turner = None    # --turn으로 띄우면 main이 Turner를 넣는다
 
-    def request(self):
-        """다음 프레임 저장을 건다. 값이 모자라 걸지 못하면 False."""
+    def request(self, turn=False):
+        """다음 프레임 저장을 건다. 값이 모자라 걸지 못하면 False.
+        turn이면 회전 촬영의 한 칸이라, 다 찍은 뒤 벨트를 옮긴다."""
         problem = label_problem(self.label)
         if problem:
             self.term.say(problem)
             return False
         if self.pending is not None:
             return True
+        belt_mm = self.args.belt_mm
+        if self.turner is not None and self.turner.belt.position is not None:
+            belt_mm = round(self.turner.belt.position, 3)
         self.pending = {"after": time.time(), "need": set(self.args.exposure),
-                        "part": self.part, "label": dict(self.label), "note": self.note}
+                        "part": self.part, "label": dict(self.label), "note": self.note,
+                        "turn": turn, "belt_mm": belt_mm}
         return True
+
+    def toggle_turn(self, now):
+        t = self.turner
+        if t is None:
+            self.term.say("회전 촬영은 --turn 각도를 주고 띄워야 쓴다")
+            return
+        if t.on:
+            t.stop()
+            self.term.say("회전 촬영 멈춤 (%d/%d칸)" % (t.taken, t.shots))
+            return
+        problem = label_problem(self.label)
+        if problem:
+            self.term.say(problem)
+            return
+        if self.label["angle_deg"] is None:
+            self.label["angle_deg"] = 0.0
+        self.auto = False
+        t.start(now)
+        self.term.say("회전 촬영 시작: 한 칸 %+g° (벨트 %+.2f mm), %d칸" % (t.step_deg, t.belt_mm, t.shots))
+
+    def turn_tick(self, now):
+        """회전 촬영 중이면 벨트가 섰는지 보고, 찍을 때면 저장을 건다."""
+        t = self.turner
+        if t is None or not t.on or self.pending is not None:
+            return
+        state = t.poll(now)
+        if state == "timeout":
+            self.term.say("벨트가 서지 않아 회전 촬영을 멈춘다. 컨트롤러 상태를 확인한다")
+        elif state == "ready":
+            if self.request(turn=True):
+                t.taking()
+            else:
+                t.stop()
+
+    def turn_shot_done(self, now):
+        moved, msg = self.turner.shot_done(now)
+        if moved:
+            # 벨트를 옮긴 만큼 다음 칸의 각도를 늘린다. 0~360으로 둔다.
+            self.label["angle_deg"] = round(((self.label["angle_deg"] or 0.0) + self.turner.step_deg) % 360.0, 3)
+        if msg:
+            self.term.say(msg)
 
     def on_frame(self, frame):
         rgb, order, err = decode(frame)
@@ -296,6 +415,8 @@ class Capture:
             self.save(rgb, frame, order, err, req)
         if not req["need"]:
             self.pending = None
+            if req["turn"] and self.turner is not None and self.turner.on:
+                self.turn_shot_done(now)
 
     def save(self, rgb, frame, order, err, req):
         out_dir = FRAMES / req["part"]
@@ -318,7 +439,7 @@ class Capture:
             "camera": self.args.camera,
             "firmware": list(self.fw) if self.fw else None,
             "label": req["label"],
-            "belt_mm": self.args.belt_mm,
+            "belt_mm": req["belt_mm"],
             "rig": self.rig,
             "note": req["note"],
         })
@@ -350,6 +471,10 @@ class Capture:
         """키 하나를 처리한다. 끝내야 하면 False."""
         if key in (" ", "s"):
             self.request()
+        elif key == "t":
+            self.toggle_turn(time.time())
+        elif key == "a" and self.turner is not None and self.turner.on:
+            self.term.say("회전 촬영 중에는 자동 저장을 쓰지 않는다. t로 회전 촬영을 먼저 멈춘다")
         elif key == "a":
             self.auto = not self.auto
             self.next_auto = 0.0
@@ -414,6 +539,8 @@ class Capture:
         text = "%s | %s | E%d %.1ffps | 저장 %d | 자동 %s" % (
             self.part, self.values_text(), expo, fps, self.saved,
             "%.1fs" % self.interval if self.auto else "끔")
+        if self.turner is not None and self.turner.on:
+            text += " | 회전 %d/%d" % (self.turner.taken, self.turner.shots)
         if self.note:
             text += " | 메모 있음"
         if self.pending is not None:
@@ -427,10 +554,40 @@ class Capture:
         # Hershey 글꼴은 한글을 못 그려서 창 글자는 영문으로 둔다.
         text = "%s  %s  E%d  saved %d%s" % (self.part, self.values_text(), frame["exposure_us"],
                                             self.saved, "  AUTO" if self.auto else "")
+        if self.turner is not None and self.turner.on:
+            text += "  TURN %d/%d" % (self.turner.taken, self.turner.shots)
         for color, thick in (((0, 0, 0), 3), ((255, 255, 255), 1)):
             cv2.putText(view, text, (8, view.shape[0] - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.5,
                         color, thick, cv2.LINE_AA)
         return view
+
+
+def open_turner(args):
+    """--turn에 쓸 벨트를 열어 (Turner, 알릴 말)을 돌려준다. 열지 못하면 (None, 이유)다."""
+    import devices
+    import roller_kinematics as rk
+    from conveyor import EXBOX_MOVE_FEED, open_belt
+
+    cfg = rk.load()
+    try:
+        geom = rk.Geometry.from_dict(cfg)
+        name = args.belt or devices.line(cfg["line"])["controller"]
+        belt = open_belt("exbox", name)
+    except Exception as exc:
+        hint = " (라인이나 arm.sh가 그 컨트롤러 포트를 쓰고 있으면 끈다)" if any(
+            w in str(exc).lower() for w in ("busy", "lock")) else ""
+        return None, "벨트 컨트롤러를 열지 못했다: %s%s" % (exc, hint)
+    if belt.state is None or belt.state.lower() in BELT_STATES:
+        why = "답이 없다" if belt.state is None else "%s다" % BELT_STATES[belt.state.lower()]
+        belt.close()
+        return None, "벨트 컨트롤러 %s가 %s. 원점 복귀를 마친 뒤 다시 실행한다" % (name, why)
+    turner = Turner(belt, args.turn, rk.belt_for_cylinder(geom, args.turn), args.settle, EXBOX_MOVE_FEED)
+    msg = "벨트 %s(%s 라인 롤러): 한 칸 %+g° = 벨트 %+.2f mm, 한 바퀴 %d칸 (원기둥 지름 %g mm, 미끄럼 %g)" % (
+        name, cfg["line"], args.turn, turner.belt_mm, turner.shots, 2 * geom.R, geom.slip)
+    if abs(turner.shots * abs(args.turn) - 360.0) > 1e-6:
+        msg += ". 360°가 %g°로 나눠떨어지지 않아 %d칸(%.1f°)까지 찍는다" % (
+            abs(args.turn), turner.shots, turner.shots * abs(args.turn))
+    return turner, msg
 
 
 def main():
@@ -449,13 +606,23 @@ def main():
     ap.add_argument("--angle", type=float, help="각도(°) 첫 값. 머플러")
     ap.add_argument("--angle-step", type=float, default=15.0, help="[ ] 키 한 칸")
     ap.add_argument("--belt-mm", type=float, help="벨트 위치를 손으로 적을 때")
+    ap.add_argument("--turn", type=float, help="롤러 위 원기둥을 이 각도(°)씩 벨트로 돌리며 한 바퀴 찍는다. t 키로 시작")
+    ap.add_argument("--belt", default="", help="--turn에 쓸 벨트 컨트롤러(devices.json 이름이나 경로). "
+                                               "비우면 config/roller.json의 line이 쓰는 컨트롤러")
+    ap.add_argument("--settle", type=float, default=0.5, help="--turn에서 벨트가 선 뒤 찍기 전에 기다리는 초")
     ap.add_argument("--note", default="", help="첫 메모")
     ap.add_argument("--view", action="store_true", help="미리보기 창도 띄운다")
     args = ap.parse_args()
 
     interactive = sys.stdin.isatty()
-    if not interactive and args.auto <= 0:
-        print("키를 받을 터미널이 없다. 터미널에서 실행하거나 --auto 초 를 준다")
+    if args.turn is not None and not 0 < abs(args.turn) <= 90:
+        print("--turn은 0이 아닌 ±90° 안쪽 각도다: %g" % args.turn)
+        return 2
+    if args.turn is not None and args.auto > 0:
+        print("--turn과 --auto는 같이 쓰지 않는다. 회전 촬영은 벨트가 선 뒤에 찍는다")
+        return 2
+    if not interactive and args.auto <= 0 and args.turn is None:
+        print("키를 받을 터미널이 없다. 터미널에서 실행하거나 --auto 초 나 --turn 각도를 준다")
         return 2
     if args.view and not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
         print("화면이 없어 --view를 쓸 수 없다")
@@ -477,6 +644,12 @@ def main():
     if not ok:
         return 1
     source, rgb_gain = board_source(args.exposure)
+    turner = None
+    if args.turn is not None:
+        turner, msg = open_turner(args)
+        print(msg)
+        if turner is None:
+            return 1
 
     # 카메라 모듈은 여기서 불러온다. 기록이 덜 찼을 때는 openmv·pygame을 불러오지 않는다.
     from camera_link import REBOOT_WAIT, find_camera_port, open_camera
@@ -489,12 +662,15 @@ def main():
     except Exception as exc:
         hint = " (OpenMV IDE가 포트를 쓰고 있으면 연결을 끊는다)" if any(w in str(exc).lower() for w in ("busy", "lock")) else ""
         print("카메라를 열지 못했다: %s%s" % (exc, hint))
+        if turner is not None:
+            turner.belt.close()
         return 1
 
     parser = FrameParser()
     last_error = 0.0
     with (Terminal() if interactive else Headless()) as term:
         cap = Capture(args, term, rig, rgb_gain, fw)
+        cap.turner = turner
         try:
             cam.stop()
             deadline = time.time() + REBOOT_WAIT
@@ -508,6 +684,12 @@ def main():
                 args.camera, port, BOARD_SCRIPT.name, " / ".join(map(str, args.exposure))))
             if interactive:
                 term.say(HELP)
+                if turner is not None:
+                    term.say("부품을 롤러에 얹고 t를 누르면 회전 촬영을 시작한다")
+            elif turner is not None:
+                cap.toggle_turn(time.time())
+                if not turner.on:
+                    raise KeyboardInterrupt   # 값이 모자라 시작하지 못했다. 정리하고 끝낸다
             while True:
                 try:
                     text = cam.read_stdout()
@@ -527,6 +709,9 @@ def main():
                 if args.count and cap.saved >= args.count:
                     break
                 now = time.time()
+                cap.turn_tick(now)
+                if turner is not None and not interactive and not turner.on and cap.pending is None:
+                    break   # 터미널 없이 돌린 회전 촬영이 한 바퀴를 마쳤거나 멈췄다
                 if cap.auto and cap.pending is None and now >= cap.next_auto:
                     if cap.request():
                         cap.next_auto = now + cap.interval
@@ -555,6 +740,8 @@ def main():
                 print("카메라 정리 중 오류: %s" % exc, file=sys.stderr)
             finally:
                 cam.disconnect()
+                if turner is not None:
+                    turner.belt.close()
             if args.view:
                 cv2.destroyAllWindows()
     if parser.broken:
