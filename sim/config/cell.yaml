@@ -14,10 +14,11 @@ table:              # 셀을 올린 테이블
   center_y: 0.0
   measured: false
 
-belt:               # 벨트 윗면(물건이 놓이는 면)
-  length: 0.70
-  width: 0.15
-  height: 0.08      # 테이블 윗면에서 벨트 윗면까지
+belt:               # 컨베이어 몸통. 지금은 WLKATA 가이드북(2022) 7쪽의 컨베이어 세트 외형 610×100×50 mm다.
+                    # 물건이 실려 가는 거리는 530 mm. 벨트 고무의 폭과 정확한 윗면 높이는 실측 전이다
+  length: 0.61
+  width: 0.10
+  height: 0.05      # 테이블 윗면에서 벨트 윗면까지
   center_x: 0.0     # 원점에서 벨트 가운데까지 x
   measured: false
 
