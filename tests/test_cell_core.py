@@ -17,6 +17,9 @@ def run(ctrl, clock, sec):
 
 
 PICK = {"x": 230.0, "y": 10.0, "z": 55.0}
+POSES_FOREIGN = dict(POSES, poly_drop={"pose": POSES["rework"]["pose"], "belt": "line2"})
+# 남의 벨트를 잡는 작업. move는 남의 벨트 위 자리로 내려가지 않아 잡지 않으니 pick_place로 시험한다.
+PLACE_FOREIGN = {"op": "pick_place", "pick": {"name": "rework"}, "place": {"name": "poly_drop"}}
 
 
 class CellCoreTest(unittest.TestCase):
@@ -25,7 +28,7 @@ class CellCoreTest(unittest.TestCase):
         self.ser = FakeSerial(self.clock)
         self.cfg = {"arms": {"arm1": dict(S)}}
         self.ctrl = CellController(self.ser, "line1", "arm1", lambda: self.cfg, lambda: POSES,
-                                   lambda *a: CALIB, clock=self.clock)
+                                   lambda *a: CALIB, clock=self.clock, sleep=self.clock.advance)
 
     def test_start_sends_only_status(self):
         ctrl, ser, clock = self.ctrl, self.ser, self.clock
@@ -153,10 +156,9 @@ class CellCoreTest(unittest.TestCase):
         calls = []
         ctrl.request_hold = lambda line, holder, on: calls.append((line, holder, on))
         ctrl.foreign_held = lambda line, holder: False
-        poses = dict(POSES, poly_drop={"pose": POSES["rework"]["pose"], "belt": "line2"})
-        ctrl.load_poses = lambda: poses
+        ctrl.load_poses = lambda: POSES_FOREIGN
         run(ctrl, clock, 0.2)
-        ctrl.submit({"id": "h", "op": "move", "name": "poly_drop"}); run(ctrl, clock, 2.5)
+        ctrl.submit(dict(PLACE_FOREIGN, id="h")); run(ctrl, clock, 2.5)
         self.assertFalse(any(c.startswith("M20") for c in ser.log))          # 벨트가 안 서서 움직이지 않았다
         self.assertIn("세우지 못했다", ctrl.pop_done()[0]["reason"])
         self.assertGreaterEqual(sum(1 for c in calls if c[2]), 4)             # 0.5초마다 다시 요청
@@ -166,9 +168,9 @@ class CellCoreTest(unittest.TestCase):
         ctrl, ser, clock = self.ctrl, self.ser, self.clock
         ctrl.request_hold = lambda line, holder, on: None
         ctrl.foreign_held = lambda line, holder: True
-        ctrl.load_poses = lambda: dict(POSES, poly_drop={"pose": POSES["rework"]["pose"], "belt": "line2"})
+        ctrl.load_poses = lambda: POSES_FOREIGN
         run(ctrl, clock, 0.2)
-        ctrl.submit({"id": "h", "op": "move", "name": "poly_drop"}); run(ctrl, clock, 3.0)
+        ctrl.submit(dict(PLACE_FOREIGN, id="h")); run(ctrl, clock, 15.0)
         self.assertTrue(ctrl.pop_done()[0]["ok"])
 
     def test_belt_chunk_matches_old_step(self):
@@ -261,10 +263,10 @@ class CellCoreTest(unittest.TestCase):
         calls = []
         ctrl.request_hold = lambda line, holder, on: calls.append((clock(), line, on))
         ctrl.foreign_held = lambda line, holder: True
-        ctrl.load_poses = lambda: dict(POSES, poly_drop={"pose": POSES["rework"]["pose"], "belt": "line2"})
+        ctrl.load_poses = lambda: POSES_FOREIGN
         ctrl._belt_left_sec = lambda: 0.0      # 기한에서 벨트 시간을 일부러 빼, 팔 이동이 줄에 남은 채 실패하게 한다
         run(ctrl, clock, 0.2); ctrl.move(300.0); run(ctrl, clock, 0.2)
-        ctrl.submit({"id": "h", "op": "move", "name": "poly_drop"}); run(ctrl, clock, 8.0)
+        ctrl.submit(dict(PLACE_FOREIGN, id="h")); run(ctrl, clock, 8.0)
         self.assertIn("시간 안에", ctrl.pop_done()[0]["reason"])
         self.assertEqual([q["kind"] for q in ser._queue], ["belt", "arm"])   # 팔 이동이 아직 줄에 있다
         moved_at = None
@@ -299,11 +301,194 @@ class CellCoreTest(unittest.TestCase):
         run(ctrl, clock, 0.2); ser.reject_next = "Error,A102,Soft limit:X"
         ctrl.submit({"id": "r", "op": "jog", "dx": 300.0}); run(ctrl, clock, 0.1)
         st = ctrl.arm_state()
-        self.assertEqual(set(st), {"arm", "state", "pose", "joints", "d", "pump", "job", "halted", "log"})
+        self.assertEqual(set(st), {"arm", "state", "ctrl_state", "pose", "joints", "d", "pump", "job", "halted", "log"})
         self.assertEqual(st["state"], "Run")
         self.assertEqual(st["job"], {"id": "r", "op": "jog", "step": 1, "steps": 1})
         self.assertEqual(st["log"], [[1, "Error,A102,Soft limit:X"]])
         self.assertAlmostEqual(st["pose"]["x"], 198.67, places=2)
+
+
+    # ----- 마지막 리뷰 고침 -----
+
+    def foreign(self, held=True):
+        """남의 벨트(line2) 잡기 요청을 (시각, 라인, on)으로 모은다."""
+        calls = []
+        self.ctrl.request_hold = lambda line, holder, on: calls.append((self.clock(), line, on))
+        self.ctrl.foreign_held = lambda line, holder: held
+        self.ctrl.load_poses = lambda: POSES_FOREIGN
+        return calls
+
+    def long_move_in_flight(self, more=3.0):
+        """아직 닿지 않았고 기한이 지금보다 more초 넘게 남은 팔 이동이 나간 때까지 민다. 그 기한을 돌려준다."""
+        for _ in range(200):
+            run(self.ctrl, self.clock, TICK)
+            job = self.ctrl._job
+            cur = job and job["cur"]
+            if (cur and cur["kind"] == "motion" and cur["deadline"] - self.clock() > more
+                    and abs(cur["target"]["x"] - self.ser.pose["x"]) > 1.0):
+                return cur["deadline"]
+        self.fail("긴 팔 이동이 나가지 않았다")
+
+    def test_move_to_foreign_spot_stops_at_safe_height_without_hold(self):
+        ctrl, ser, clock = self.ctrl, self.ser, self.clock
+        calls = self.foreign()
+        run(ctrl, clock, 0.2)
+        self.assertIsNone(ctrl.submit({"id": "m", "op": "move", "name": "poly_drop"}))
+        run(ctrl, clock, 3.0)
+        self.assertEqual(ctrl.pop_done(), [{"id": "m", "op": "move", "ok": True,
+                                            "reason": "남의 벨트 위 자리라 안전 높이에서 멈춘다"}])
+        self.assertEqual(calls, [])                              # 잡지 않았다
+        self.assertEqual((ser.pose["x"], ser.pose["y"], ser.pose["z"]), (150.0, 120.0, 150.0))  # 자리 위 안전 높이에서 멈춘다
+
+    def test_arm_reports_idle_while_belt_runs(self):
+        ctrl, ser, clock = self.ctrl, self.ser, self.clock
+        run(ctrl, clock, 0.2); ctrl.speed(40); run(ctrl, clock, 1.0)
+        st = ctrl.arm_state()
+        self.assertEqual((st["state"], st["ctrl_state"]), ("Idle", "Run"))   # 벨트가 돌아도 팔은 서 있다
+        self.assertIsNone(ctrl.submit({"id": "j", "op": "jog", "dx": 5.0})); run(ctrl, clock, 0.05)
+        self.assertEqual(ctrl.arm_state()["state"], "Run")       # 작업 중
+        run(ctrl, clock, 2.0)
+        self.assertTrue(ctrl.pop_done()[0]["ok"])
+        run(ctrl, clock, 0.4)
+        self.assertEqual(ctrl.arm_state()["state"], "Idle")
+
+    def test_arm_moving_without_job_is_run(self):
+        ctrl, ser, clock = self.ctrl, self.ser, self.clock
+        run(ctrl, clock, 0.2); ctrl.speed(40); run(ctrl, clock, 1.0)
+        with ctrl._lock:
+            ctrl._wire.jog(5.0, 0.0, 0.0, 0.0, 2000)          # 작업 밖에서 나간 팔 이동
+        for _ in range(40):
+            run(ctrl, clock, TICK)
+            if abs(ctrl.arm_state()["pose"]["x"] - 203.67) < 0.01:
+                break
+        self.assertEqual(ctrl.arm_state()["state"], "Run")       # 좌표가 막 바뀌었다
+        run(ctrl, clock, 0.35)
+        self.assertEqual(ctrl.arm_state()["state"], "Idle")
+
+    def test_hold_reported_during_job(self):
+        ctrl, ser, clock = self.ctrl, self.ser, self.clock
+        run(ctrl, clock, 0.2)
+        self.assertIsNone(ctrl.submit({"id": "j", "op": "jog", "dz": -50.0})); run(ctrl, clock, 0.1)
+        ser.freeze("Hold"); run(ctrl, clock, 0.1)
+        st = ctrl.arm_state()
+        self.assertEqual((st["state"], st["ctrl_state"]), ("Hold", "Hold"))
+        self.assertIsNotNone(st["job"])                          # 작업 중이어도 Hold를 그대로 알린다
+
+    def test_alarm_or_hold_mid_move_fails_at_once(self):
+        for state in ("Hold", "Alarm"):
+            clock = FakeClock(); ser = FakeSerial(clock)
+            ctrl = CellController(ser, "line1", "arm1", lambda: self.cfg, lambda: POSES,
+                                  lambda *a: CALIB, clock=clock)
+            run(ctrl, clock, 0.2)
+            self.assertIsNone(ctrl.submit({"id": "j", "op": "jog", "dz": -50.0})); run(ctrl, clock, 0.05)
+            ser.freeze(state); run(ctrl, clock, 0.3)
+            self.assertEqual(ctrl.pop_done(), [], state)          # 보낸 뒤 0.4초 전의 줄로는 끝내지 않는다
+            run(ctrl, clock, 0.2)                                 # 기한(약 6.5초)까지 기다리지 않는다
+            done = ctrl.pop_done()
+            self.assertEqual(len(done), 1, state)
+            self.assertFalse(done[0]["ok"]); self.assertIn(state, done[0]["reason"])
+
+    def test_hold_mid_foreign_job_keeps_hold_until_resumed_and_still(self):
+        ctrl, ser, clock = self.ctrl, self.ser, self.clock
+        calls = self.foreign()
+        run(ctrl, clock, 0.2)
+        self.assertIsNone(ctrl.submit(dict(PLACE_FOREIGN, id="h")))
+        self.long_move_in_flight()
+        ser.freeze("Hold"); run(ctrl, clock, 0.5)
+        self.assertIn("Hold", ctrl.pop_done()[0]["reason"])
+        t_fail = clock(); run(ctrl, clock, 3.0)
+        self.assertFalse(any(not on for t, line, on in calls))   # Hold인 동안은 놓지 않는다
+        self.assertGreaterEqual(sum(1 for t, line, on in calls if on and t > t_fail), 5)
+        ser.freeze(None); t_resume = clock(); run(ctrl, clock, 3.0)
+        releases = [t for t, line, on in calls if not on]
+        self.assertEqual(len(releases), 1)
+        self.assertGreaterEqual(releases[0], t_resume + 1.5 - 1e-6)
+
+    def test_disconnect_keeps_foreign_hold_until_step_deadline(self):
+        ctrl, ser, clock = self.ctrl, self.ser, self.clock
+        calls = self.foreign()
+        run(ctrl, clock, 0.2)
+        self.assertIsNone(ctrl.submit(dict(PLACE_FOREIGN, id="h")))
+        deadline = self.long_move_in_flight()
+        ser.fail = True; t_fail = clock() + TICK
+        run(ctrl, clock, deadline - clock() + 1.0)
+        self.assertEqual(ctrl.arm_state()["state"], "Disconnected")
+        self.assertIn("포트", ctrl.pop_done()[0]["reason"])
+        releases = [t for t, line, on in calls if not on]
+        self.assertEqual(len(releases), 1)
+        self.assertGreaterEqual(releases[0], deadline - 1e-6)
+        self.assertLessEqual(releases[0], deadline + TICK + 1e-6)
+        renew = [t for t, line, on in calls if on and t >= t_fail]
+        self.assertGreaterEqual(len(renew), int((deadline - t_fail) / 0.5))   # 끊긴 뒤에도 0.5초마다 이었다
+        self.assertEqual(calls[-1][2], False)                    # 놓은 뒤로는 요청하지 않는다
+
+    def test_close_keeps_foreign_hold_at_most_three_seconds(self):
+        ctrl, ser, clock = self.ctrl, self.ser, self.clock
+        calls = self.foreign()
+        run(ctrl, clock, 0.2)
+        self.assertIsNone(ctrl.submit(dict(PLACE_FOREIGN, id="h")))
+        self.long_move_in_flight(more=3.5)
+        t_close = clock(); n = len(ser.log)
+        ctrl.close()
+        releases = [t for t, line, on in calls if not on]
+        self.assertEqual(len(releases), 1)
+        self.assertAlmostEqual(releases[0], t_close + 3.0, places=6)
+        self.assertGreaterEqual(sum(1 for t, line, on in calls if on and t >= t_close), 6)
+        self.assertEqual(len(ser.log), n)                        # 닫는 동안 컨트롤러에는 보내지 않는다
+        self.assertEqual(ctrl.pop_done()[-1]["reason"], "컨트롤러를 닫았다")
+
+    def test_close_releases_at_short_in_flight_deadline(self):
+        ctrl, ser, clock = self.ctrl, self.ser, self.clock
+        calls = self.foreign()
+        run(ctrl, clock, 0.2)
+        self.assertIsNone(ctrl.submit(dict(PLACE_FOREIGN, id="h")))
+        self.long_move_in_flight()
+        ctrl._job["cur"]["deadline"] = ctrl._motion_deadline = clock() + 1.0   # 기한이 1초 남은 이동
+        t_close = clock(); ctrl.close()
+        releases = [t for t, line, on in calls if not on]
+        self.assertEqual(len(releases), 1)
+        self.assertAlmostEqual(releases[0], t_close + 1.0, places=6)
+
+    def test_close_without_foreign_hold_does_not_wait(self):
+        ctrl, clock = self.ctrl, self.clock
+        run(ctrl, clock, 0.2)
+        ctrl.submit({"id": "j", "op": "jog", "dz": -50.0}); run(ctrl, clock, 0.1)
+        t_close = clock(); ctrl.close()
+        self.assertEqual(clock(), t_close)
+
+    def test_home_job_succeeds(self):
+        ctrl, ser, clock = self.ctrl, self.ser, self.clock
+        run(ctrl, clock, 0.2)
+        self.assertIsNone(ctrl.submit({"id": "h", "op": "home"})); run(ctrl, clock, 2.0)
+        self.assertIn("$H", ser.log)
+        self.assertEqual(ctrl.pop_done(), [{"id": "h", "op": "home", "ok": True, "reason": ""}])
+
+    def test_home_job_fails_on_alarm_or_hold(self):
+        for state in ("Alarm", "Hold"):
+            clock = FakeClock(); ser = FakeSerial(clock)
+            ctrl = CellController(ser, "line1", "arm1", lambda: self.cfg, lambda: POSES,
+                                  lambda *a: CALIB, clock=clock)
+            if state == "Alarm":
+                ser.freeze("Alarm")                               # $H를 받지 않고 Alarm 그대로다
+            run(ctrl, clock, 0.2)
+            self.assertIsNone(ctrl.submit({"id": "h", "op": "home"})); run(ctrl, clock, 0.1)
+            if state == "Hold":
+                ser.freeze("Hold")                                # 원점 복귀 중 일시 정지
+            run(ctrl, clock, 0.5)
+            done = ctrl.pop_done()
+            self.assertEqual(len(done), 1, state)
+            self.assertFalse(done[0]["ok"]); self.assertIn(state, done[0]["reason"])
+
+    def test_home_job_times_out_after_60_seconds(self):
+        ctrl, ser, clock = self.ctrl, self.ser, self.clock
+        run(ctrl, clock, 0.2)
+        self.assertIsNone(ctrl.submit({"id": "h", "op": "home"})); run(ctrl, clock, 0.1)
+        ser.freeze("Home")                                        # 끝나지 않는 원점 복귀
+        run(ctrl, clock, 59.0)
+        self.assertEqual(ctrl.pop_done(), [])
+        run(ctrl, clock, 1.5)
+        done = ctrl.pop_done()
+        self.assertFalse(done[0]["ok"]); self.assertIn("60초", done[0]["reason"])
 
 
 if __name__ == "__main__":

@@ -34,6 +34,10 @@ STOPPED_SEC = 0.3                # D축 위치가 이만큼 그대로면 벨트�
 BELT_END_TOL = 0.05              # 보낸 벨트 이동이 끝났다고 보는 D축 거리(mm)
 ARM_STILL_SEC = 1.5              # 실패한 작업의 남의 벨트는 팔이 이만큼 그대로일 때 놓는다
 STILL_TOL = 0.05                 # 팔이 "그대로"로 보는 좌표·관절 차이(mm, °)
+ARM_IDLE_SEC = 0.3               # 벨트가 돌아 상태가 Run이어도 팔 좌표·관절이 이만큼 그대로면 팔은 Idle로 알린다
+HOME_TIMEOUT_SEC = 60.0          # 원점 복귀가 이만큼 넘게 끝나지 않으면 실패
+CLOSE_HOLD_SEC = 3.0             # 닫을 때 남의 벨트 잡기를 이어 가는 최대 시간(보낸 팔 이동의 기한까지)
+STOP_STATES = ("Alarm", "Hold")  # 팔 단계 중에 읽히면 그 단계를 바로 실패시키는 상태
 LOG_KEEP = 20
 STOPPED = "멈춤"
 EPS = 1e-6                       # 0.05초씩 더한 시계의 부동소수 오차
@@ -68,7 +72,7 @@ class _Wire:
 
 
 class CellController:
-    def __init__(self, ser, line, arm, load_cfg, load_poses, load_calib, clock=time.time):
+    def __init__(self, ser, line, arm, load_cfg, load_poses, load_calib, clock=time.time, sleep=time.sleep):
         self.ser = ser
         self.line = line
         self.arm = arm
@@ -77,6 +81,7 @@ class CellController:
         self.load_poses = load_poses
         self.load_calib = load_calib
         self.clock = clock
+        self.sleep = sleep           # close()가 남의 벨트 잡기를 이어 가며 기다릴 때 쓴다
         # 남의 벨트 잡기. 노드가 바꿔 끼운다.
         self.request_hold = lambda line, holder, on: None
         self.foreign_held = lambda line, holder: False
@@ -119,6 +124,8 @@ class CellController:
         self._linger = {}
         self._still_ref = None       # 팔 좌표·관절 비교 기준
         self._still_since = None     # 팔이 마지막으로 움직인 시각
+        self._motion_deadline = None  # 마지막으로 보낸 팔 이동의 기한. 끊기거나 닫힐 때 잡기를 이어 갈 시각
+        self._linger_until = None    # 포트가 끊긴 뒤 남의 벨트 잡기를 이어 갈 시각
         self._blocked_at = None      # 팔 이동이 줄에서 기다릴 수 있는 때(Hold·거리 이동·답 없음)를 마지막으로 본 시각
 
     # ----- 벨트 -----
@@ -245,21 +252,29 @@ class CellController:
             return reason
 
     def arm_state(self):
+        """팔의 상태. state는 팔 자신의 상태다: 작업 중이면 Run, Hold·Alarm·Home은 작업 중이어도 그대로,
+        벨트만 돌아 컨트롤러가 Run이면 팔 좌표·관절이 0.3초 그대로일 때 Idle이다. ctrl_state는 상태 줄 그대로다."""
         with self._lock:
             now = self.clock()
             st = self._fresh(now)
+            raw = None if (self._disconnected or st is None) else st["state"]
             if self._disconnected:
                 state = "Disconnected"
             elif st is None:
                 state = "NoReply"
+            elif raw in mb.BLOCKED:
+                state = raw
             elif self._job is not None:
                 state = "Run"
+            elif raw == "Run" and self._arm_still(now):
+                state = "Idle"
             else:
-                state = st["state"]
+                state = raw
             last, job = self._status, self._job
             return {
                 "arm": self.arm,
                 "state": state,
+                "ctrl_state": raw,
                 "pose": dict(last["pose"]) if last else None,
                 "joints": dict(last["joints"]) if last else None,
                 "d": last["d"] if last else None,
@@ -287,7 +302,9 @@ class CellController:
         self._thread.start()
 
     def close(self):
-        """스레드를 멈추고 포트를 닫는다. 벨트는 세우되 흡착·팔에는 아무것도 보내지 않는다."""
+        """스레드를 멈추고 포트를 닫는다. 벨트는 세우되 흡착·팔에는 아무것도 보내지 않는다.
+        남의 벨트를 잡고 있었으면 이미 보낸 팔 이동이 아직 갈 수 있어, 그 이동의 기한까지(길어야 3초)
+        잡기를 이어 간 뒤 놓는다."""
         self._running = False
         thread = self._thread
         if thread is not None and thread is not threading.current_thread():
@@ -298,20 +315,30 @@ class CellController:
                 return
             self._closed = True
             self.value = 0
+            now = self.clock()
             if self._job is not None:
-                self._finish_job(False, "컨트롤러를 닫았다", calls, release_now=True)
-            # 닫을 때는 바로 놓는다. 노드가 내려가면 잡기 기한(1.5초)으로도 저절로 풀린다.
-            for line in self._linger:
-                calls.append((line, self.arm, False))
+                self._finish_job(False, "컨트롤러를 닫았다", calls)    # 잡은 남의 벨트는 _linger로 간다
+            lines = list(self._linger)
             self._linger.clear()
+            until = self._linger_until if self._disconnected else self._motion_deadline
+            wait = min(max(0.0, until - now), CLOSE_HOLD_SEC) if lines and until is not None else 0.0
         self._call(calls)
+        # 포트는 더 만지지 않고 잡기만 이어 간다. tick은 _closed라 아무것도 하지 않는다.
+        end = now + wait
+        while lines and self.clock() < end - EPS:
+            self._call([(line, self.arm, True) for line in lines])
+            self.sleep(min(HOLD_REPEAT_SEC, end - self.clock()))
+        self._call([(line, self.arm, False) for line in lines])
         try:
             self.ser.close()
         except Exception:
             pass
 
     def tick(self):
-        if self._closed or self._disconnected:
+        if self._closed:
+            return
+        if self._disconnected:
+            self._tick_disconnected()
             return
         # 노드 쪽 함수는 잠금 밖에서 부른다. _foreign은 tick을 도는 스레드만 바꾼다.
         held = {line: self._ask_foreign(line) for line in list(self._foreign)}
@@ -335,17 +362,21 @@ class CellController:
         self._call(calls)
 
     def _loop(self):
-        while self._running and not self._closed and not self._disconnected:
+        # 끊긴 뒤에도 남의 벨트 잡기가 남았으면 그것을 이어 가려고 돈다(포트는 만지지 않는다).
+        while self._running and not self._closed and (not self._disconnected or self._linger):
             t0 = time.monotonic()
             try:
                 self.tick()
             except Exception as exc:
-                # 고치지 못한 오류다. 포트를 더 다루지 않고 끊긴 것으로 둔다.
                 calls = []
                 with self._lock:
-                    self._disconnect("내부 오류로 포트를 놓는다: %s %s" % (type(exc).__name__, exc), calls)
+                    if self._disconnected:
+                        # 끊긴 뒤 잡기를 이어 가다 오류가 났다. 더 하지 않는다(잡기 기한 1.5초로 풀린다).
+                        self._linger.clear()
+                    else:
+                        # 고치지 못한 오류다. 포트를 더 다루지 않고 끊긴 것으로 둔다.
+                        self._disconnect("내부 오류로 포트를 놓는다: %s %s" % (type(exc).__name__, exc), calls)
                 self._call(calls)
-                return
             time.sleep(max(0.0, POLL - (time.monotonic() - t0)))
 
     # ----- 안쪽: 포트 -----
@@ -387,6 +418,12 @@ class CellController:
             return None
         return self._status
 
+    def _arm_still(self, now):
+        """팔이 서 있다고 볼 수 있으면 True: 원점 복귀를 기다리지 않고, 실패한 작업이 남긴 잡기도 없고
+        (보낸 팔 이동이 아직 줄에 있을 수 있다), 좌표·관절이 0.3초 그대로다."""
+        return (not self._home_requested and not self._linger and self._still_since is not None
+                and now - self._still_since >= ARM_IDLE_SEC - EPS)
+
     def _add_log(self, line):
         self._log_n += 1
         self._log.append([self._log_n, line])
@@ -408,9 +445,26 @@ class CellController:
         self.value, self._move_request, self._home_requested, self._deferred = 0, None, False, None
         if self._job is not None:
             self._finish_job(False, "포트 오류로 컨트롤러와 끊겼다: %s" % why, calls)
-        # 팔이 멎었는지 더 볼 수 없다. 놓는다고 알리지 않고 다시 요청도 하지 않는다.
-        # 그 라인은 잡기 기한(1.5초)이 지나면 저절로 풀린다(노드가 죽었을 때와 같다).
-        self._linger.clear()
+        # 팔이 멎었는지 더 볼 수 없지만, 컨트롤러는 이미 받은 팔 이동을 끝까지 할 수 있다.
+        # 노드는 살아 있으니 보낸 이동의 기한까지 잡기를 이어 간 뒤 놓는다. 기한이 지났어도
+        # 잡기 기한(1.5초)만큼은 이어 간다(잡기를 그냥 끊었을 때보다 일찍 놓지 않게).
+        now = self.clock()
+        self._linger_until = max(self._motion_deadline or now, now + HOLD_LEASE_SEC)
+
+    def _tick_disconnected(self):
+        """끊긴 뒤의 tick. 포트는 만지지 않고 남의 벨트 잡기만 이어 가다가 기한이 되면 놓는다."""
+        calls = []
+        with self._lock:
+            if self._closed or not self._linger:
+                return
+            now = self.clock()
+            if now >= self._linger_until - EPS:
+                for line in self._linger:
+                    calls.append((line, self.arm, False))
+                self._linger.clear()
+            else:
+                self._renew_foreign(now, calls)
+        self._call(calls)
 
     def _call(self, calls):
         for line, holder, on in calls:
@@ -582,10 +636,12 @@ class CellController:
                     held[line] = now
                     calls.append((line, self.arm, True))
 
-    def _finish_job(self, ok, reason, calls, release_now=False):
+    def _finish_job(self, ok, reason, calls):
         job, self._job = self._job, None
+        if ok and not reason:
+            reason = job.get("note", "")     # 성공했지만 알릴 말(남의 벨트 위 자리라 안전 높이에서 멈춤 등)
         self._done.append({"id": job["id"], "op": job["op"], "ok": ok, "reason": reason})
-        if ok or release_now:
+        if ok:
             # 성공이면 보낸 팔 이동이 모두 닿았다. 바로 놓는다.
             for line in self._foreign:
                 calls.append((line, self.arm, False))
@@ -658,6 +714,10 @@ class CellController:
         if kind == "sleep":
             job["cur"] = {"kind": "sleep", "t0": now, "sec": float(step[1])}
             return None
+        if kind == "note":
+            job["note"] = str(step[1])
+            job["cur"] = {"kind": "done"}
+            return None
         st = self._fresh(now)
         if st is None:
             return "팔이 답하지 않아 다음 단계를 보내지 않았다"
@@ -671,7 +731,7 @@ class CellController:
                 return "Hold(일시 정지)라 원점 복귀를 보내지 않았다"
             self._wire.home()
             self._after_home()
-            job["cur"] = {"kind": "home", "t0": now}
+            job["cur"] = {"kind": "home", "t0": now, "mark": self._log_n}
             return None
         if state in mb.BLOCKED:
             return "%s 상태라 다음 단계를 보내지 않았다" % state
@@ -710,6 +770,7 @@ class CellController:
                "deadline": now + expected + TIMEOUT_MARGIN_SEC, "mark": self._log_n}
         send()
         job["cur"] = cur
+        self._motion_deadline = cur["deadline"]
         return None
 
     def _arrived(self, cur, st):
@@ -748,11 +809,20 @@ class CellController:
                 return True
             if late is not None and late["state"] == "Idle" and not self._arrived(cur, late):
                 return "목표에 닿지 않았다: %s" % self._error_since(cur["mark"])
+            if late is not None and late["state"] in STOP_STATES:
+                # 일시 정지나 알람이다. 기한까지 기다리지 않고 그 상태를 이유로 바로 실패시킨다.
+                return "이동 중 %s 상태가 됐다: %s" % (late["state"], self._error_since(cur["mark"]))
             if now > cur["deadline"]:
                 return "시간 안에 닿지 않았다"
             return None
         if kind == "home":
-            return True if late is not None and late["state"] == "Idle" else None
+            if late is not None and late["state"] == "Idle":
+                return True
+            if late is not None and late["state"] in STOP_STATES:
+                return "원점 복귀를 보냈는데 %s 상태다: %s" % (late["state"], self._error_since(cur["mark"]))
+            if now - cur["t0"] > HOME_TIMEOUT_SEC:
+                return "원점 복귀가 %d초 안에 끝나지 않았다" % HOME_TIMEOUT_SEC
+            return None
         if kind == "resume":
             if st is not None and self._status_at > cur["t0"] + EPS and st["state"] != "Hold":
                 return True

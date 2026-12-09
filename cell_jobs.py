@@ -9,6 +9,7 @@ ROS도 시리얼도 쓰지 않는 순수 계산이다. 단계를 실제로 보�
   ("pump", "on" | "off" | "blow")
   ("sleep", sec)
   ("home",), ("resume",)
+  ("note", text)                    보내는 것 없이, 작업이 성공하면 done의 reason으로 알릴 말
 """
 import math
 
@@ -16,6 +17,8 @@ import arm_calib
 import mirobot as mb
 
 DEFAULT_JOINT_FEED = 600
+BLOW_SEC = 0.5              # 불어서 놓는 시간. 고정 값이다(설정의 grip_wait_sec와 따로)
+FOREIGN_MOVE_NOTE = "남의 벨트 위 자리라 안전 높이에서 멈춘다"
 
 
 class JobRejected(Exception):
@@ -76,6 +79,11 @@ def _full_pose(x, y, z, c):
     return {"x": x, "y": y, "z": z, "a": 0.0, "b": 0.0, "c": c}
 
 
+def _lift(now, z):
+    """지금 자리에서 z로 곧게 오르는 목표. A B C는 지금 값을 둔다(오르면서 컵 방향을 바꾸지 않는다)."""
+    return {"x": now["x"], "y": now["y"], "z": z, "a": now["a"], "b": now["b"], "c": now["c"]}
+
+
 def _saved(poses, name, missing):
     """저장한 자리를 (pose, belt)로 푼다. x y z a b c가 다 유한한 숫자여야 한다.
     없는 이름이면 missing을 이유로 거절한다."""
@@ -121,7 +129,7 @@ def _lift_over(status, s, pose, feed):
     now = status["pose"]
     first = max(safe, now["z"])         # 지금 높이가 안전 높이보다 높으면 내려가지 않는다
     travel = max(safe, pose["z"])       # 목표가 더 높으면 옆으로는 그 높이에서 옮긴다
-    return [("move", _full_pose(now["x"], now["y"], first, now["c"]), feed),
+    return [("move", _lift(now, first), feed),
             ("move", dict(pose, z=travel), feed),
             ("move", dict(pose), feed)]
 
@@ -135,7 +143,14 @@ def _plan_move(cmd, status, s, poses, own_line):
         pose = {"x": _num(p["x"], "x"), "y": _num(p["y"], "y"), "z": _num(p["z"], "z"),
                 "a": _num(p.get("a", 0.0), "a"), "b": _num(p.get("b", 0.0), "b"),
                 "c": _num(p.get("c", status["pose"]["c"]), "c")}
-    return _holds([belt], own_line) + _lift_over(status, s, pose, s["feed_mm_min"])
+    steps = _lift_over(status, s, pose, s["feed_mm_min"])
+    if belt and belt != own_line:
+        # 다른 컨트롤러의 벨트 위 자리다. 그 벨트가 돌 수 있으니 내려가지 않고 목표 위
+        # 안전 높이(목표가 더 높으면 목표 높이)에서 멈춘다. 안전 높이 아래로 가지 않으니 벨트를 잡지 않는다.
+        steps = steps[:2]
+        if steps[-1][1]["z"] > pose["z"]:
+            steps.insert(0, ("note", FOREIGN_MOVE_NOTE))
+    return steps
 
 
 def _plan_pick_place(cmd, status, s, poses, calib, own_line):
@@ -153,7 +168,7 @@ def _plan_pick_place(cmd, status, s, poses, calib, own_line):
     pick_up = max(safe, pick["z"])
     place_up = max(safe, place["z"])
     steps = _holds([pick_belt, place_belt], own_line)
-    steps += [("move", _full_pose(now["x"], now["y"], first, now["c"]), fast),
+    steps += [("move", _lift(now, first), fast),
               ("move", dict(pick, z=pick_up), fast),
               ("move", dict(pick, z=pick["z"] + up), fast),
               ("move", dict(pick), slow),
@@ -162,7 +177,7 @@ def _plan_pick_place(cmd, status, s, poses, calib, own_line):
               ("move", dict(place, z=place_up), fast),
               ("move", dict(place, z=place["z"] + up), fast),
               ("move", dict(place), slow),
-              ("pump", "blow"), ("sleep", s["grip_wait_sec"]), ("pump", "off"),
+              ("pump", "blow"), ("sleep", BLOW_SEC), ("pump", "off"),
               ("move", dict(place, z=place_up), fast)]
     return steps
 

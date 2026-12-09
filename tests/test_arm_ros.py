@@ -73,6 +73,38 @@ class RosArmTest(unittest.TestCase):
         cid = self.arm.goto(POSE, 150.0, 2000)
         self.assertTrue(self.arm.wait_done(cid, 5.0)["ok"])
 
+    def test_goto_with_name_sends_saved_spot(self):
+        wait(lambda: self.arm.status())
+        cid = self.arm.goto(POSE, 150.0, 2000, name="rework")   # 이름을 주면 좌표 대신 저장한 자리로 간다
+        self.assertTrue(self.arm.wait_done(cid, 5.0)["ok"])
+        self.assertEqual((self.ser.pose["x"], self.ser.pose["y"], self.ser.pose["z"]), (150.0, 120.0, 70.0))
+
+    def test_goto_foreign_spot_reports_note(self):
+        wait(lambda: self.arm.status())
+        self.arm.ctrl.pop_messages()
+        cid = self.arm.goto(POSE, 150.0, 2000, name="poly_drop")
+        done = self.arm.wait_done(cid, 5.0)
+        self.assertTrue(done["ok"])
+        self.assertEqual(self.ser.pose["z"], 150.0)
+        msgs = wait(lambda: self.arm.ctrl.pop_messages())
+        self.assertIn("남의 벨트 위 자리라 안전 높이에서 멈춘다", msgs)   # 조종 칸에도 알린다
+
+    def test_status_idle_while_belt_runs(self):
+        wait(lambda: self.arm.status())
+        self.assertEqual(self.ctrl.speed(40), "ok")
+        st = wait(lambda: self.ser.d > 2.0 and self.arm.status())
+        wait(lambda: self.arm.status()["state"] == "Idle")       # 벨트가 돌아도 팔은 Idle이라 도구 키가 먹는다
+        self.assertEqual(self.ctrl.state, "Run")
+
+    def test_status_state_mapping(self):
+        self.executor.remove_node(self.node)       # 진짜 상태가 끼어들지 않게 한다
+        time.sleep(0.1)
+        base = {"pose": {"x": 0.0}, "joints": {"J1": 0.0}, "d": 0.0, "pump": 0}
+        for state, job, want in (("Idle", {"id": "a"}, "Run"), ("Hold", {"id": "a"}, "Hold"),
+                                 ("Alarm", {"id": "a"}, "Alarm"), ("Idle", None, "Idle")):
+            self.arm._state = (time.monotonic(), dict(base, state=state, job=job))
+            self.assertEqual(self.arm.status()["state"], want, (state, job))
+
     def test_jog_moves_pose(self):
         wait(lambda: self.arm.status())
         cid = self.arm.jog(5.0, 0.0, 0.0, 0.0, 2000)
@@ -127,6 +159,37 @@ class RosArmTest(unittest.TestCase):
         pub.publish(String(data="RED@160,120"))
         wait(lambda: (blocks.poll(), blocks.latest())[1])
         self.assertEqual(blocks.latest(), [("RED", 160, 120)])
+
+
+@unittest.skipUnless(HAVE_ROS, "rclpy를 불러올 수 없다")
+class RosLinkSignalTest(unittest.TestCase):
+    SCRIPT = """
+import os, signal, sys, time
+sys.path.insert(0, %r)
+import rclpy
+from std_msgs.msg import String
+import arm_ros
+link = arm_ros.RosLink(signals=False)
+pub = link.node.create_publisher(String, "/sigtest_%s", 10)
+try:
+    os.kill(os.getpid(), signal.SIGINT)
+    time.sleep(1.0)
+    print("no interrupt")
+except KeyboardInterrupt:
+    pub.publish(String(data="stop"))      # Ctrl+C 뒤에도 보낼 수 있어야 한다
+    print("published", rclpy.ok())
+link.close()
+"""
+
+    def test_ctrl_c_keeps_link_usable(self):
+        import os
+        import subprocess
+        import sys
+        import uuid
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        out = subprocess.run([sys.executable, "-c", self.SCRIPT % (root, uuid.uuid4().hex[:8])],
+                             capture_output=True, text=True, timeout=30)
+        self.assertIn("published True", out.stdout, out.stdout + out.stderr)
 
 
 if __name__ == "__main__":

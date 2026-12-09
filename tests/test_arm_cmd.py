@@ -72,6 +72,53 @@ class DescribeTest(unittest.TestCase):
         self.assertEqual(arm_cmd.describe(cmd, "arm1"), "arm1: 집는자리 자리에서 집어서 rework에 놓는다")
 
 
+class StopTest(unittest.TestCase):
+    class Arm:
+        name = "arm2"
+
+        def __init__(self, interrupt_times):
+            self.sent = []
+            self.interrupt_times = interrupt_times
+
+        def send(self, cmd):
+            self.sent.append(cmd)
+            return "id%d" % len(self.sent)
+
+        def wait_done(self, cid, timeout):
+            if self.interrupt_times:
+                self.interrupt_times -= 1
+                raise KeyboardInterrupt
+            return {"id": cid, "ok": True, "reason": ""}
+
+    def test_done_passes_through(self):
+        arm = self.Arm(0)
+        self.assertEqual(arm_cmd.wait_done_or_stop(arm, "a", 1.0, lambda s: None)["ok"], True)
+        self.assertEqual(arm.sent, [])
+
+    def test_ctrl_c_sends_stop(self):
+        arm, said = self.Arm(1), []
+        self.assertIs(arm_cmd.wait_done_or_stop(arm, "a", 1.0, said.append), arm_cmd.STOP_SENT)
+        self.assertEqual(arm.sent, [{"op": "stop"}])
+        self.assertIn("stop", said[-1])
+
+    def test_second_ctrl_c_while_waiting_for_stop_ack(self):
+        arm, said = self.Arm(2), []
+        self.assertIs(arm_cmd.wait_done_or_stop(arm, "a", 1.0, said.append), arm_cmd.STOP_SENT)
+        self.assertEqual(arm.sent, [{"op": "stop"}])             # stop은 한 번만 보낸다
+
+
+class RecheckTest(unittest.TestCase):
+    def test_same_block_passes(self):
+        self.assertIsNone(arm_cmd.recheck_block(("RED", 161, 122), ("RED", 160, 120)))
+
+    def test_moved_or_unstable_or_other_block_refused(self):
+        for got, word in ((("RED", 164, 120), "움직였다"), ("블럭이 2개 보인다", "2개"), (("BLUE", 160, 120), "BLUE")):
+            why = arm_cmd.recheck_block(got, ("RED", 160, 120))
+            self.assertIsNotNone(why, got)
+            self.assertIn(word, why)
+            self.assertIn("보내지 않는다", why)
+
+
 class PickZTest(unittest.TestCase):
     def test_resolve(self):
         self.assertIsNone(arm_cmd.resolve_pick_z(None, ""))

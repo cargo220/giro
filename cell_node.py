@@ -37,6 +37,7 @@ import serial
 import rclpy
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
+from rclpy.signals import SignalHandlerOptions
 from rcl_interfaces.msg import ParameterDescriptor
 from std_msgs.msg import Bool, Empty, Float32, Int32, String
 
@@ -61,6 +62,7 @@ class CellNode(Node):
         self.resume_speed = None
         self.resume_at = None
         self._hold_states = {}       # {라인: (상태, 받은 시각)}
+        self._hold_asked = {}        # {라인: 지금 잡기를 처음 요청한 시각}. 그 뒤에 받은 상태만 믿는다
         self._hold_lock = threading.Lock()
         controller.request_hold = self.request_hold
         controller.foreign_held = self.foreign_held
@@ -209,6 +211,8 @@ class CellNode(Node):
         for done in self.controller.pop_done():
             if not done["ok"]:
                 self.get_logger().warn("팔 작업 %s 실패: %s" % (done["id"], done["reason"]))
+            elif done["reason"]:
+                self.get_logger().info("팔 작업 %s: %s" % (done["id"], done["reason"]))
             self._publish_done(done)
 
     def publish_arm_state(self):
@@ -217,6 +221,12 @@ class CellNode(Node):
     # ----- 벨트 잡기 -----
     def request_hold(self, line, holder, on):
         """이 컨트롤러의 팔이 남의 벨트를 잡아 달라(풀어 달라)고 알린다. 컨트롤러 스레드에서 부른다."""
+        with self._hold_lock:
+            if on:
+                # 이어서 다시 보내는 요청은 처음 시각을 그대로 둔다. 놓을 때까지가 한 번의 잡기다.
+                self._hold_asked.setdefault(line, time.monotonic())
+            else:
+                self._hold_asked.pop(line, None)
         self.hold_pub.publish(String(data=json.dumps({"line": line, "holder": holder, "on": bool(on)})))
 
     def on_hold(self, msg):
@@ -245,17 +255,20 @@ class CellNode(Node):
             self._hold_states[line] = (state, time.monotonic())
 
     def foreign_held(self, line, holder):
-        """그 라인이 holder에게 잡혀 서 있다고 0.5초 안에 알려 왔는가."""
+        """그 라인이 holder에게 잡혀 서 있다고, 이번 잡기를 요청한 뒤 0.5초 안에 알려 왔는가.
+        요청 전에 받은 상태(앞 작업의 잡기가 풀리기 전 상태일 수 있다)는 믿지 않는다."""
         with self._hold_lock:
             entry = self._hold_states.get(line)
-        if entry is None:
+            asked = self._hold_asked.get(line)
+        if entry is None or asked is None:
             return False
         state, at = entry
-        return (time.monotonic() - at <= FOREIGN_FRESH_SEC
+        return (at > asked and time.monotonic() - at <= FOREIGN_FRESH_SEC
                 and holder in state.get("held_by", []) and bool(state.get("stopped")))
 
     def shutdown(self):
-        # Ctrl+C로 끝나도 벨트를 세우고 포트를 닫는다.
+        # Ctrl+C로 끝나도 벨트를 세우고 포트를 닫는다. 남의 벨트를 잡고 있었으면 보낸 팔 이동의 기한까지
+        # (길어야 3초) 잡기를 이어 간 뒤 놓는다(CellController.close).
         self.controller.close()
 
 
@@ -282,7 +295,9 @@ def build(node_params):
 
 
 def main():
-    rclpy.init()
+    # Ctrl+C(SIGINT)는 rclpy가 아니라 파이썬이 KeyboardInterrupt로 받게 한다. rclpy 처리기는 Ctrl+C에 context를
+    # 먼저 닫아, 닫는 동안 남의 벨트 잡기를 이어 가거나 놓는다는 요청을 보낼 수 없다. SIGTERM은 rclpy가 받는다.
+    rclpy.init(signal_handler_options=SignalHandlerOptions.SIGTERM)
     # 파라미터는 노드가 있어야 읽으므로 임시 노드로 먼저 읽는다.
     probe = rclpy.create_node("cell_params")
     controller_name = probe.declare_parameter("controller", "ctrl1").value
@@ -304,10 +319,10 @@ def main():
     try:
         rclpy.spin(node)
     except (KeyboardInterrupt, ExternalShutdownException):
-        # Humble은 Ctrl+C를 ExternalShutdownException으로 끝내기도 한다.
+        # Ctrl+C는 KeyboardInterrupt로, SIGTERM은 rclpy가 context를 닫아 ExternalShutdownException으로 온다.
         pass
     except Exception:
-        # Ctrl+C가 발행 콜백 도중에 오면 이미 닫힌 context로 발행하다 오류가 난다.
+        # SIGTERM이 발행 콜백 도중에 오면 이미 닫힌 context로 발행하다 오류가 난다.
         if rclpy.ok():
             raise
     finally:

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # cell.sh가 띄우기 전에 하는 점검이다. 고른 라인의 컨트롤러·카메라가 꽂혀 있는지, 다른 프로그램이 그 포트를 쥐고 있지 않은지 본다.
-# 포트를 열지 않는다. /proc/<pid>/fd 링크가 그 장치의 실제 경로를 가리키는 프로세스만 찾는다.
+# 포트를 열지 않는다. 꽂혀 있는지는 경로가 있는지로, 쥐고 있는지는 /proc/<pid>/fd 링크가 그 장치의 실제 경로를
+# 가리키는 프로세스로 본다.
 #
 #   python3 cell_check.py lines:=line1,line2
 # 문제가 없으면 "점검 통과"를 찍고 0, 있으면 문제마다 한 줄 찍고 1로 끝난다.
@@ -71,6 +72,10 @@ def check(lines, proc_root="/proc", cfg=None):
                 port = devices.resolve(kind, label, cfg)
             except devices.DeviceError as exc:
                 problems.append(str(exc))
+                continue
+            if not os.path.exists(port):
+                # 경로를 적어 둔 장치는 resolve가 있는지 보지 않는다. 열어 보지 않고 경로만 본다.
+                problems.append("%s(%s)이 꽂혀 있지 않다" % (label, port))
                 continue
             for pid, cmd in holders(port, proc_root):
                 problems.append("%s을 pid %d %s이(가) 쓰고 있다. 끈다" % (label, pid, cmd))

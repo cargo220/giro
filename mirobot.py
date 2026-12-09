@@ -181,8 +181,9 @@ class Arm:
         self.send("M20 G90 G01 X%.2f Y%.2f Z%.2f A%.2f B%.2f C%.2f F%d" % (
             pose["x"], pose["y"], pose["z"], pose["a"], pose["b"], pose["c"], feed))
 
-    def goto(self, target, safe_z, feed):
-        """지금 자리에서 safe_z까지 올라 → 목표 위로 → 내려간다. 지금 자리를 못 읽으면 보내지 않고 False다."""
+    def goto(self, target, safe_z, feed, name=None):
+        """지금 자리에서 safe_z까지 올라 → 목표 위로 → 내려간다. 지금 자리를 못 읽으면 보내지 않고 False다.
+        name(저장한 자리 이름)은 ROS 쪽 RosArm.goto와 모양을 맞추려고 받기만 하고 쓰지 않는다."""
         status = self.status()
         if status is None:
             return False

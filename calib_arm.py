@@ -8,6 +8,7 @@
 #   python3 calib_arm.py --arm arm2 --detect obj    # 블럭 대신 벨트보다 밝은 물건(흰 머플러 모형 등)
 #   python3 calib_arm.py --arm arm2 --detect obj --part cyl   # 부품마다 파일을 나눈다(calib-arm2-cam1-cyl.json)
 #   python3 calib_arm.py --arm arm2 --ros           # 포트·카메라를 열지 않고 cell.sh로 띄운 노드를 거친다(ROS 2 환경을 불러온 셸에서)
+#                                                   # 카메라는 그 팔 컨트롤러 라인의 카메라다(--camera를 다르게 주면 거절)
 #
 # 라인(giro_line.sh)과 조종 도구(arm.sh)는 끄고 띄운다. 카메라 포트와 컨트롤러 포트를 같이 쓰기 때문이다.
 # OpenMV IDE도 연결을 끊는다. 카메라에는 camera-ros.py(--detect obj면 camera-obj.py)를 올려
@@ -33,6 +34,8 @@
 #
 # --ros는 컨트롤러 노드에서 팔 상태를, 라인의 /blocks 토픽에서 블럭 자리를 받는다. 카메라 스크립트는 런치의
 # detect:=(block|obj)가 고르니 --detect는 무시한다. 벨트 키(, .)는 그 팔 컨트롤러의 D축으로 간다.
+# /blocks는 그 팔 컨트롤러 라인의 카메라가 보낸 것이라, 보정 파일 이름의 카메라도 그 라인의 카메라로 정한다.
+# --camera를 그와 다르게 주면 다른 카메라의 픽셀이 섞이니 거절한다.
 #
 # 점과 결과는 m을 누를 때마다 config/calib-<팔>-<카메라>.json에 저장한다. 다시 띄우면 이어서 모은다.
 # o는 안전 높이로 올라 → 블럭 위로 옮기고 → 보정 때 팔 끝을 둔 높이로 내려간다. 보정한 범위 밖이면 가지 않는다.
@@ -49,6 +52,7 @@ import serial
 
 import arm_calib as ac
 import arm_teleop as at
+import devices
 import mirobot as mb
 from board_script import strip_comments
 from term_keys import Terminal
@@ -318,9 +322,22 @@ def start_camera(cam, script):
     cam.streaming(False)
 
 
-def run_ros(args, cfg, path, points):
+def ros_camera(arm, given, cfg, dev=None):
+    """--ros에서 쓸 카메라 이름과 거절 이유. 픽셀은 그 팔 컨트롤러 라인의 /blocks에서 오므로 그 라인의 카메라다.
+    given(--camera)을 다르게 주면 (None, 이유)다."""
+    controller = cfg["arms"][arm].get("controller")
+    _, line = devices.line_for_controller(controller, dev if dev is not None else devices.load())
+    camera = (line or {}).get("camera")
+    if not camera:
+        return None, "컨트롤러 %s를 쓰는 라인이나 그 라인의 카메라가 config/devices.json에 없다" % controller
+    if given and given != camera:
+        return None, ("--ros에서는 %s 라인 카메라 %s의 /blocks를 받는다. --camera %s로 저장하면 다른 카메라의"
+                      " 픽셀이 섞이니 하지 않는다. --camera를 빼거나 %s로 준다" % (arm, camera, given, camera))
+    return camera, None
+
+
+def run_ros(args, cfg, path, points, camera):
     """--ros: 포트·카메라를 열지 않고 컨트롤러 노드와 라인의 /blocks 토픽으로 보정한다."""
-    import devices
     from arm_ros import RosBlocks, open_ros_arms
     link, arms = open_ros_arms(cfg, only=args.arm)
     try:
@@ -330,9 +347,9 @@ def run_ros(args, cfg, path, points):
         _, line = devices.line_for_controller(cfg["arms"][args.arm].get("controller"))
         blocks = RosBlocks(link, (line or {}).get("namespace", ""))
         with Terminal() as term:
-            tele = Calib(cfg, arms, args.arm, term, blocks, path, args.camera, points, args.part)
+            tele = Calib(cfg, arms, args.arm, term, blocks, path, camera, points, args.part)
             term.say("보정 %s ↔ %s, 점 %d개로 시작 (%s). 컨트롤러 노드를 거친다 (cell.sh)" % (
-                args.arm, args.camera, len(points), path.name))
+                args.arm, camera, len(points), path.name))
             term.say(CALIB_HELP)
             term.say(at.HELP)
             next_poll = 0.0
@@ -361,7 +378,8 @@ def run_ros(args, cfg, path, points):
 def main():
     ap = argparse.ArgumentParser(description="카메라 픽셀 → 팔 좌표 평면 보정")
     ap.add_argument("--arm", required=True, help="config/arms.json의 팔 이름")
-    ap.add_argument("--camera", default="cam1", help="config/devices.json의 카메라 이름")
+    ap.add_argument("--camera", default=None,
+                    help="config/devices.json의 카메라 이름. 없으면 cam1, --ros면 그 팔 컨트롤러 라인의 카메라")
     ap.add_argument("--port", default="", help="카메라 포트 경로. 주면 --camera의 포트 대신 쓴다")
     ap.add_argument("--new", action="store_true", help="모은 점을 버리고 처음부터 모은다")
     ap.add_argument("--part", default="", help="부품 이름(cyl, poly …). 집는 높이가 다른 부품마다 보정 파일을 나눈다")
@@ -382,12 +400,20 @@ def main():
     if args.part and not re.fullmatch(r"[a-z0-9_-]+", args.part):
         print("--part는 영문 소문자·숫자·-·_만 쓴다: %s" % args.part)
         return 1
-    path = ac.calib_path(args.arm, args.camera, args.part)
+    if args.ros:
+        camera, why = ros_camera(args.arm, args.camera, cfg)
+        if why:
+            print(why)
+            return 1
+    else:
+        camera = args.camera or "cam1"
+    args.camera = camera
+    path = ac.calib_path(args.arm, camera, args.part)
     old = None if args.new else ac.load(path)
     points = list(old["points"]) if old else []
 
     if args.ros:
-        return run_ros(args, cfg, path, points)
+        return run_ros(args, cfg, path, points, camera)
 
     from camera_link import find_camera_port, open_camera
 

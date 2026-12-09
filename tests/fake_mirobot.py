@@ -47,6 +47,8 @@ class FakeSerial:
         self.sding = False
         self.reject_next = None
         self.fail = False
+        self.frozen = None   # freeze()로 멈춘 상태(Hold·Alarm·Home). 그동안 줄의 이동은 실행하지 않는다
+        self._frozen_at = 0.0
         self._in = b""
         self._out = b""
         self._queue = []     # {"start", "end", "kind", "apply"}. 앞의 것부터 실행한다
@@ -89,6 +91,24 @@ class FakeSerial:
     def reset_input_buffer(self):
         self._out = b""
 
+    def freeze(self, state):
+        """state로 멈춘다(일시 정지 버튼, 알람, 끝나지 않는 원점 복귀 흉내). 줄에 남은 이동은 풀릴 때까지
+        실행하지 않는다. None이면 풀고, 멈춰 있던 시간만큼 남은 이동을 미룬다."""
+        now = self.clock()
+        if state is None:
+            if self.frozen is not None:
+                pause = now - self._frozen_at
+                for q in self._queue:
+                    q["start"] += pause
+                    q["end"] += pause
+                if self._queue:
+                    self._last_end += pause
+                self.frozen = None
+                self.state = "Idle"
+                self._tick()
+            return
+        self.frozen, self._frozen_at, self.state = state, now, state
+
     def close(self):
         pass
 
@@ -101,6 +121,9 @@ class FakeSerial:
         self._out += (line + "\r\n").encode()
 
     def _tick(self):
+        if self.frozen is not None:
+            self.state = self.frozen
+            return
         now = self.clock()
         while self._queue and self._queue[0]["end"] <= now:
             self._queue.pop(0)["apply"]()
@@ -134,7 +157,9 @@ class FakeSerial:
             self._reply(self._status_line())
             return
         if line == "~":
-            if self.state == "Hold":
+            if self.frozen == "Hold":
+                self.freeze(None)
+            elif self.state == "Hold":
                 self.state = "Idle"
             self._reply("ok")
             return

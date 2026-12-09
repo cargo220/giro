@@ -12,6 +12,7 @@ from collections import deque
 
 import rclpy
 from rclpy.executors import SingleThreadedExecutor
+from rclpy.signals import SignalHandlerOptions
 from std_msgs.msg import Float32, String
 
 import calib_arm
@@ -23,12 +24,14 @@ MAX_DONE = 200              # 기억해 둘 done 개수
 
 
 class RosLink:
-    """rclpy 노드 하나와 그것을 돌리는 백그라운드 스레드. 다른 곳이 이미 rclpy.init을 했으면 init을 건너뛴다."""
+    """rclpy 노드 하나와 그것을 돌리는 백그라운드 스레드. 다른 곳이 이미 rclpy.init을 했으면 init을 건너뛴다.
+    signals=False면 rclpy의 Ctrl+C 처리기를 깔지 않는다. 그러면 Ctrl+C가 보통의 KeyboardInterrupt로만 와서
+    그 뒤에도 토픽을 보낼 수 있다(rclpy 처리기는 Ctrl+C에 context를 닫아 그 뒤 발행이 실패한다)."""
 
-    def __init__(self, context=None):
+    def __init__(self, context=None, signals=True):
         self._own_init = False
         if context is None and not rclpy.ok():
-            rclpy.init()
+            rclpy.init(signal_handler_options=None if signals else SignalHandlerOptions.NO)
             self._own_init = True
         self.context = context
         self.node = rclpy.create_node("arm_tool", context=context)
@@ -129,6 +132,8 @@ class RosArm:
             self._done[cid] = done
         if not done.get("ok"):
             self.ctrl.add(done.get("reason") or "작업 실패")
+        elif done.get("reason"):
+            self.ctrl.add(done["reason"])     # 성공했지만 알릴 말(남의 벨트 위 자리라 안전 높이에서 멈춤 등)
 
     def status(self):
         with self._lock:
@@ -138,7 +143,11 @@ class RosArm:
         st = got[1]
         if st.get("pose") is None or st.get("joints") is None:
             return None
-        return {"state": "Run" if st.get("job") is not None else st["state"],
+        # 노드의 state는 팔 자신의 상태다(벨트만 돌면 Idle). 작업 중이면 Hold·Alarm·Home이 아닌 한 Run이다.
+        state = st["state"]
+        if st.get("job") is not None and state not in ("Hold", "Alarm", "Home"):
+            state = "Run"
+        return {"state": state,
                 "joints": dict(st["joints"]), "d": st["d"],
                 "pose": dict(st["pose"]), "pump": st["pump"]}
 
@@ -165,8 +174,11 @@ class RosArm:
         # 속도는 노드가 설정(joint_feed_deg_min)에서 정한다.
         return self.send({"op": "jog_joint", "joint": joint, "deg": deg})
 
-    def goto(self, target, safe_z=None, feed=None):
-        # 안전 높이와 속도는 노드가 그 팔 설정으로 정한다.
+    def goto(self, target, safe_z=None, feed=None, name=None):
+        # 안전 높이와 속도는 노드가 그 팔 설정으로 정한다. 저장한 자리면 이름으로 보낸다.
+        # 노드가 그 자리의 벨트 표시를 읽어, 다른 컨트롤러의 벨트 위면 내려가지 않고 안전 높이에서 멈춘다.
+        if name:
+            return self.send({"op": "move", "name": name})
         return self.send({"op": "move", "pose": target})
 
     def move_to(self, pose, feed=None):
@@ -192,9 +204,9 @@ class RosArm:
         self._belt_pub.publish(Float32(data=float(mm)))
 
 
-def open_ros_arms(cfg, only=None):
-    """(RosLink, {이름: RosArm})을 돌려준다. only를 주면 그 팔만 만든다."""
-    link = RosLink()
+def open_ros_arms(cfg, only=None, signals=True):
+    """(RosLink, {이름: RosArm})을 돌려준다. only를 주면 그 팔만 만든다. signals는 RosLink와 같다."""
+    link = RosLink(signals=signals)
     arms = {name: RosArm(link, cfg, name) for name in cfg["arms"] if only is None or name == only}
     return link, arms
 

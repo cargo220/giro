@@ -11,15 +11,22 @@
 #   python3 arm_cmd.py arm2 tag poly_drop none                # 표시를 지운다
 #
 # 종료 코드 0은 성공, 1은 거절·실패·취소다. 표준 입력이 터미널이 아니면 팔에 아무것도 보내지 않는다.
+# 블럭을 집을 때는 y를 받은 뒤 블럭을 한 번 더 보고, 확인한 픽셀에서 3 px 넘게 움직였으면 보내지 않는다.
+# 작업이 끝나기를 기다리는 중 Ctrl+C를 누르면 그 팔에 stop을 보낸다(남은 단계를 버리고, 이미 보낸 한 이동은
+# 끝까지 간다). 비상 정지는 컨트롤러의 정지 버튼이다.
 
 import argparse
 import copy
+import math
 import sys
 import time
 
 DONE_WAIT_SEC = 60.0        # 작업이 끝났다는 done을 기다리는 최대 시간
 STABLE_WAIT_SEC = 2.0       # 블럭이 안정되길 기다리는 최대 시간
+STOP_ACK_SEC = 1.0          # stop을 보낸 뒤 노드가 받았다는 done을 기다리는 시간
+MOVED_PX = 3.0              # y를 받은 뒤 블럭이 이만큼(px) 넘게 움직였으면 보내지 않는다
 BLOCK_WORDS = ("블럭", "물건")
+STOP_SENT = object()        # wait_done_or_stop이 Ctrl+C로 stop을 보냈다는 표시
 
 
 def pick_spec(arg, poses, blocks, calib, pick_z, camera_line):
@@ -100,6 +107,38 @@ def update_pick_z(value, part, z):
     return z
 
 
+def recheck_block(got, confirmed, tol=MOVED_PX):
+    """y를 받은 뒤 다시 본 블럭(got: Blocks.stable()의 결과)이 확인한 블럭(이름, u, v)과 같은 자리면 None,
+    아니면 보내지 않는 이유다."""
+    if isinstance(got, str):
+        return "확인한 뒤 블럭을 다시 보니 %s. 보내지 않는다" % got
+    name, u, v = got
+    name0, u0, v0 = confirmed
+    if name != name0:
+        return "확인한 뒤 보이는 블럭이 %s에서 %s로 바뀌었다. 보내지 않는다" % (name0, name)
+    moved = math.hypot(u - u0, v - v0)
+    if moved > tol:
+        return "확인한 뒤 블럭이 %.1f px 움직였다((%d, %d) → (%d, %d)). 보내지 않는다" % (moved, u0, v0, u, v)
+    return None
+
+
+def wait_done_or_stop(arm, cid, timeout, say=print):
+    """작업의 done을 기다려 돌려준다(시간 안에 없으면 None). 기다리는 중 Ctrl+C가 오면 그 팔에 stop을
+    한 번 보내고, 노드가 받았는지 잠깐 본 뒤 알리고 STOP_SENT를 돌려준다."""
+    try:
+        return arm.wait_done(cid, timeout)
+    except KeyboardInterrupt:
+        pass
+    stop_id = arm.send({"op": "stop"})
+    try:
+        ack = arm.wait_done(stop_id, STOP_ACK_SEC)
+    except KeyboardInterrupt:
+        ack = None
+    say("Ctrl+C: %s에 stop을 보냈다%s. 남은 단계는 버리고, 이미 보낸 한 이동은 끝까지 간다."
+        " 비상 정지는 컨트롤러의 정지 버튼이다" % (arm.name, "" if ack else "(노드가 받았다는 답은 아직 없다)"))
+    return STOP_SENT
+
+
 # ----- 명령 -----
 def parse(argv):
     ap = argparse.ArgumentParser(description="팔에게 집어서 놓기를 시키고 집는 높이·자리 벨트를 적는다.")
@@ -168,7 +207,8 @@ def cmd_pick_place(args, cfg):
         print("터미널이 아니라서 보내지 않는다. 사람이 y로 확인해야 한다")
         return 1
     line_name, line = devices.line_for_controller(cfg["arms"][args.arm].get("controller"))
-    link, arms = open_ros_arms(cfg, only=args.arm)
+    # rclpy의 Ctrl+C 처리기를 깔지 않는다. 깔면 Ctrl+C에 ROS가 닫혀 stop을 보낼 수 없다.
+    link, arms = open_ros_arms(cfg, only=args.arm, signals=False)
     try:
         arm = arms[args.arm]
         if not arm_teleop.wait_for_node(arm):
@@ -205,9 +245,18 @@ def cmd_pick_place(args, cfg):
         if input("보낼까? y를 누르면 팔이 움직인다 [y/N] ").strip().lower() != "y":
             print("취소")
             return 1
-        done = arm.wait_done(arm.send(cmd), DONE_WAIT_SEC)
+        if blocks is not None:
+            # 확인을 받는 동안 블럭이 움직였을 수 있다. 다시 보고 같은 자리일 때만 보낸다.
+            rb.poll()
+            why = recheck_block(rb.stable(), blocks[0])
+            if why is not None:
+                print(why)
+                return 1
+        done = wait_done_or_stop(arm, arm.send(cmd), DONE_WAIT_SEC)
     finally:
         link.close()
+    if done is STOP_SENT:
+        return 1
     if done is None:
         print("%d초 안에 끝났다는 답이 없다. 팔 상태를 직접 본다" % DONE_WAIT_SEC)
         return 1
