@@ -327,7 +327,7 @@ class CellController:
         end = now + wait
         while lines and self.clock() < end - EPS:
             self._call([(line, self.arm, True) for line in lines])
-            self.sleep(min(HOLD_REPEAT_SEC, end - self.clock()))
+            self.sleep(max(0.0, min(HOLD_REPEAT_SEC, end - self.clock())))   # 음수면 time.sleep이 ValueError를 낸다
         self._call([(line, self.arm, False) for line in lines])
         try:
             self.ser.close()

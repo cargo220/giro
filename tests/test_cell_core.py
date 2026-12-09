@@ -437,6 +437,28 @@ class CellCoreTest(unittest.TestCase):
         self.assertEqual(len(ser.log), n)                        # 닫는 동안 컨트롤러에는 보내지 않는다
         self.assertEqual(ctrl.pop_done()[-1]["reason"], "컨트롤러를 닫았다")
 
+    def test_close_does_not_sleep_negative_when_request_overruns(self):
+        ctrl, ser, clock = self.ctrl, self.ser, self.clock
+        calls = self.foreign()
+        run(ctrl, clock, 0.2)
+        self.assertIsNone(ctrl.submit(dict(PLACE_FOREIGN, id="h")))
+        self.long_move_in_flight(more=3.5)
+
+        def sleep(sec):
+            if sec < 0:
+                raise ValueError("sleep length must be non-negative")
+            clock.advance(sec)
+        ctrl.sleep = sleep
+        slow = ctrl.request_hold
+
+        def slow_request(line, holder, on):
+            slow(line, holder, on)
+            if on:
+                clock.advance(10.0)                       # 요청이 기한을 넘겨 걸린다
+        ctrl.request_hold = slow_request
+        ctrl.close()                                      # ValueError 없이 끝난다
+        self.assertEqual(calls[-1][2], False)             # 잡기는 풀었다
+
     def test_close_releases_at_short_in_flight_deadline(self):
         ctrl, ser, clock = self.ctrl, self.ser, self.clock
         calls = self.foreign()

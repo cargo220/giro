@@ -9,7 +9,7 @@
 #   ./cell.sh lines:=line1,line2
 #   ./cell.sh lines:=line1,line2 auto:=true image_view:=false
 # 팔 칸은 라인의 컨트롤러에 붙은 팔마다 하나다. 팔이 없는 라인은 팔 칸이 없다.
-# 벨트 칸에서 q를 누르면 런치 칸에 Ctrl+C를 보내고 3초 뒤 세션을 닫는다. 런치가 스스로 끝나면 엔터를 누른 뒤 닫는다.
+# 벨트 칸에서 q를 누르면 런치 칸에 Ctrl+C를 보내고 5초 뒤(닫으며 남의 벨트 잡기를 풀기까지 3.1초쯤 걸린다) 세션을 닫는다. 런치가 스스로 끝나면 엔터를 누른 뒤 닫는다.
 # 팔 칸에서 q를 누르면 그 칸만 닫힌다. 칸은 마우스로 눌러 고른다(이 세션만 마우스를 켠다).
 # 이미 같은 세션이 있으면 그 세션으로 붙는다.
 
@@ -76,7 +76,7 @@ while IFS='|' read -r name ns arm; do
     [ -z "$name" ] && continue
     teleop_ns=""
     [ -n "$ns" ] && teleop_ns=" -r __ns:=/$ns"
-    add_pane "벨트 $name" "$(bash_c "$env_cmd; python3 conveyor_teleop.py --ros-args -p speed:=$speed$teleop_ns; tmux send-keys -t $launch C-c; sleep 3; tmux kill-session -t =$SESSION")"
+    add_pane "벨트 $name" "$(bash_c "$env_cmd; python3 conveyor_teleop.py --ros-args -p speed:=$speed$teleop_ns; tmux send-keys -t $launch C-c; sleep 5; tmux kill-session -t =$SESSION")"
     [ -n "$arm" ] && arms+=("$arm")
 done <<< "$plan"
 for arm in "${arms[@]:-}"; do

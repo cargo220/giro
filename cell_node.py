@@ -288,8 +288,9 @@ def build(node_params):
     camera = devices.line(line, dev).get("camera")
     port = devices.resolve("controller", controller_name, dev)
     ser = mirobot.open_serial(port, cfg["baud"])
+    # 저장 파일은 {팔: {자리: …}} 모양이다. 컨트롤러는 자기 팔의 {자리: …}만 이름으로 찾는다.
     ctrl = CellController(
-        ser, line, arm, mirobot.load_config, arm_teleop.load_poses,
+        ser, line, arm, mirobot.load_config, lambda: arm_teleop.load_poses().get(arm, {}),
         lambda part: arm_calib.load(arm_calib.calib_path(arm, camera, part)))
     return ctrl, line, arm, port
 

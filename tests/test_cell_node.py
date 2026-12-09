@@ -2,6 +2,7 @@ import json
 import threading
 import time
 import unittest
+from unittest import mock
 import uuid
 
 try:
@@ -202,3 +203,35 @@ class CellNodeTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class BuildPosesTest(unittest.TestCase):
+    """build()가 저장 파일({팔: {자리}}) 모양에서 자기 팔의 자리만 컨트롤러에 넘기는지 본다."""
+
+    def test_named_move_for_arm2_is_accepted_with_file_shaped_poses(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        import arm_teleop
+        import cell_node
+        pose = {"x": 150.0, "y": 120.0, "z": 70.0, "a": 0.0, "b": 0.0, "c": 0.0}
+        filed = {"arm1": {"rework": {"pose": pose}}, "arm2": {"roller": {"pose": pose, "belt": "line2"}}}
+        clock = RealClock()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "arm_poses.json"
+            path.write_text(json.dumps(filed), encoding="utf-8")
+            cfg = {"baud": 115200, "arms": {"arm2": dict(S, controller="ctrl2")}}
+            with mock.patch.object(arm_teleop, "POSES", path), \
+                    mock.patch.object(cell_node.mirobot, "load_config", lambda *a: cfg), \
+                    mock.patch.object(cell_node.mirobot, "open_serial", lambda port, baud: FakeSerial(clock)), \
+                    mock.patch.object(cell_node.devices, "load", lambda *a: {}), \
+                    mock.patch.object(cell_node.devices, "line", lambda *a: {"camera": "cam1"}), \
+                    mock.patch.object(cell_node.devices, "resolve", lambda *a: "fake-port"):
+                ctrl, line, arm, port = cell_node.build(("ctrl2", "line2", "arm2"))
+                try:
+                    self.assertEqual(arm, "arm2")
+                    self.assertEqual(ctrl.load_poses(), filed["arm2"])
+                    ctrl.tick()
+                    self.assertIsNone(ctrl.submit({"id": "m", "op": "move", "name": "roller"}))
+                finally:
+                    ctrl.close()
