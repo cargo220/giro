@@ -22,7 +22,8 @@
 - 브랜치는 `main`(Lee가 고름). 커밋은 Lee가 이 계획을 실행하라고 하면서 커밋도 맡겼을 때만 태스크마다 한다. 아니면 변경만 남기고 보고한다. `dataset/rig.json`, `captures/`, `.cursor/`, `.obsidian/`, 점이 0개인 `config/calib-*.json`은 커밋하지 않는다.
 - 실행 전 확인: 다른 세션(보정 작업)이 같은 폴더에서 `arm_teleop.py`, `mirobot.py`, `launch/giro_line.launch.py`, `arm.md`, `calib_arm.py`, `arm_calib.py`, `camera-obj.py`를 고쳤다. 2026-12-03 기준으로 손은 뗐고 커밋은 아직이다. 이 계획도 그 파일들을 고치니, 그쪽 작업이 커밋된 것을 `git status`로 확인한 뒤 시작한다. 커밋 전이면 시작하지 말고 Lee에게 알린다. 그쪽이 더한 것은 지우지 않고 이어 쓴다: 관절 모드(`j` 키, `Arm.jog_joint`, `joint_feed_deg_min`), 보정 `n` 키, `calib_arm.py --detect obj`, 런치 `detect:=obj`(`camera-obj.py`), `arm_calib`의 닮음꼴 변환.
 - 시험 명령(이 계획 전체): `bash -c "source /opt/ros/humble/setup.bash && cd /home/lee/giro && python3 -m unittest discover -s tests -t . -v"`. rclpy가 필요한 시험은 rclpy를 못 불러오면 건너뛴다.
-- 고정 값: 상태 묻기 주기 0.05초(`conveyor.EXBOX_POLL`), 보낸 직후 움직이는 중으로 보는 시간 0.4초(`GRACE_SEC`), 불어서 놓기 0.5초, 벨트 한 칸 0.25초 분량, 벨트 최고 2400 mm/min, 벨트 거리 이동 900 mm/min. `/armN/state` 0.2초마다, `conveyor/position`·`conveyor/moving` 0.1초마다, `conveyor/state` 1초마다.
+- **팔·벨트 번갈이는 없다** (Lee 결정, 2026-12-09). 벨트 명령과 팔 명령은 들어오는 대로 컨트롤러에 보내고, 팔 작업 중에도 벨트 속도·이동·정지는 바로 적용한다. 그래서 단계가 끝났는지는 `Idle`이 아니라 **도착**으로 본다: 상태 줄의 좌표(관절 이동이면 관절 각도)가 목표와 0.5 mm(°) 안으로 두 번 연속 읽히면 도착. 보낸 뒤 0.4초가 지났는데 `Idle`이고 도착하지 않았으면 컨트롤러가 받지 않은 것이라 작업 실패(이유에 컨트롤러 오류 줄을 붙인다). 거리 ÷ 속도로 잡은 시간보다 5초 넘게 도착하지 않아도 실패.
+- 고정 값: 상태 묻기 주기 0.05초(`conveyor.EXBOX_POLL`), 받지 않은 이동을 가리는 시간 0.4초, 불어서 놓기 0.5초, 벨트 한 칸 0.25초 분량, 벨트 최고 2400 mm/min, 벨트 거리 이동 900 mm/min. `/armN/state` 0.2초마다, `conveyor/position`·`conveyor/moving` 0.1초마다, `conveyor/state` 1초마다.
 - 새 설정 칸 처음 값(`config/arms.json`, 팔 칸에 없으면 맨 위, 거기도 없으면 이 값): `approach_mm` 20.0, `slow_feed_mm_min` 600, `grip_wait_sec` 0.5. `safe_z_mm`, `z_min_mm`, `pick_z_mm`은 처음 값 없음(None).
 - 벨트 잡기(다른 컨트롤러의 벨트 세우기) 값: 잡기 요청 0.5초마다, 1.5초 넘게 요청이 없으면 풀림, 2.0초 안에 못 세우면 작업 거절, D축 위치가 0.3초 동안 그대로면 선 것으로 본다. 토픽 `/cell/belt_hold`(요청)와 `/cell/belt_hold_state`(0.2초마다 상태), 둘 다 `std_msgs/String` JSON.
 - 시연 흐름(스펙): arm2 혼자 cam1 구역에서 나눠, 원기둥은 벨트1 롤러(arm2 컨트롤러)에, 다각형은 arm1 컨트롤러의 벨트에 올린다. 컨트롤러 하나에 벨트 하나라 조종 도구의 벨트 키는 그 칸 팔의 컨트롤러로 간다(`belt_arm` 설정은 없앤다).
@@ -46,7 +47,7 @@
 | `devices.py` (고침) | `line_for_controller()` |
 | `conveyor.py` (고침) | 벨트 한 칸 계산을 `belt_chunk()`로 빼서 `ExboxConveyor`와 `cell_core`가 같이 쓴다 |
 | `cell_jobs.py` (새로) | 팔 명령(JSON 사전) → 단계 목록, 높이·범위 검사. ROS·시리얼 없음 |
-| `cell_core.py` (새로) | `CellController`: 시리얼을 쥔 스레드, 상태, 벨트, 단계 실행, 팔·벨트 번갈이, 멈춤 |
+| `cell_core.py` (새로) | `CellController`: 시리얼을 쥔 스레드, 상태, 벨트, 단계 실행(도착 판정), 벨트 잡기, 멈춤 |
 | `cell_node.py` (새로) | ROS 토픽 ↔ `CellController` |
 | `arm_ros.py` (새로) | `RosLink`, `RosArm`(`mirobot.Arm`과 같은 메서드), `RosBlocks` |
 | `arm_teleop.py`, `calib_arm.py` (고침) | `--ros`, 팔마다 높이 값, `Arm.goto()` 사용 |
@@ -68,8 +69,9 @@
 **Interfaces:**
 - Produces:
   - `tests.fake_mirobot.FakeClock()`: `.now() -> float`, `.advance(sec)`. 호출 가능 객체로도 쓴다(`clock()` == `clock.now()`).
-  - `tests.fake_mirobot.FakeSerial(clock, state="Idle")`: `.port`, `.write(bytes) -> int`, `.read(n) -> bytes`, `.close()`, `.reset_input_buffer()`; 시험용 `.log: list[str]`(CRLF 뺀 줄, 줄바꿈 없는 `~`도 `"~"`로), `.state`, `.pose: dict`, `.d: float`, `.pump: int`, `.silent: bool`(True면 `?`에 답 안 함), `.sding: bool`(True면 다음 이동 명령에 `SDing`으로 답하고 실행 안 함), `.fail: bool`(True면 read/write가 `serial.SerialException`).
-    - `?` → `mirobot.STATUS_RE`가 읽는 상태 줄(`Angle(ABCDXYZ)`의 넷째 값이 `d`). `M20 G90|G91 G01 X.. Y.. Z.. A.. B.. C.. F..` → pose 갱신, 0.2초 동안 `Run`. `M21 G91 G01 D.. F..` → `d` 갱신, `abs(D)/F*60`초 동안 `Run`. `M3 S1000|S500|S0` → `pump` 1000/500/0. `$H` → 1초 동안 `Home`, 끝나면 `Idle`, pose를 원점(198.67, 0, 230.72, 0, 0, 0)으로. `~` → `Hold`면 `Idle`. `Hold`·`Alarm`일 때 이동은 기록만 하고 실행하지 않는다. 명령마다 `ok` 줄을 낸다.
+  - `tests.fake_mirobot.FakeSerial(clock, state="Idle")`: `.port`, `.write(bytes) -> int`, `.read(n) -> bytes`, `.close()`, `.reset_input_buffer()`; 시험용 `.log: list[str]`(CRLF 뺀 줄, 줄바꿈 없는 `~`도 `"~"`로), `.state`, `.pose: dict`, `.d: float`, `.pump: int`, `.joints: dict`(J1~J6), `.history: list[tuple[str, dict]]`(받은 명령과 그 순간의 pose 사본), `.silent: bool`(True면 `?`에 답 안 함), `.sding: bool`(True면 다음 이동 명령에 `SDing`으로 답하고 실행 안 함), `.reject_next: str | None`(문자열이면 다음 이동 명령에 그 줄, 예 `"Error,A102,Soft limit:X"`로 답하고 실행 안 함), `.fail: bool`(True면 read/write가 `serial.SerialException`).
+    - 이동은 **받은 순서대로 한 줄씩** 실행한다(펌웨어가 차례로 실행한다는 가정). 줄마다 걸리는 시간이 지나야 그 줄의 결과(pose·d·joints)가 반영되고, 실행할 줄이 남아 있는 동안 상태는 `Run`.
+    - `?` → `mirobot.STATUS_RE`가 읽는 상태 줄(`Angle(ABCDXYZ)`은 J4 J5 J6 D J1 J2 J3 순서). `M20 G90|G91 G01 X.. Y.. Z.. A.. B.. C.. F..` → pose, 0.2초. `M21 G91 G01 D.. F..` → `d`, `abs(D)/F*60`초. `M21 G91 G01 <X~C 가운데 하나><deg> F..` → 그 관절, 0.2초. `M3 S1000|S500|S0` → `pump` 1000/500/0, **줄을 기다리지 않고 바로**(흡착을 일찍 보내면 시험이 잡아내게). `$H` → 1초 동안 `Home`, 끝나면 `Idle`, pose를 원점(198.67, 0, 230.72, 0, 0, 0)으로. `~` → `Hold`면 `Idle`. `Hold`·`Alarm`일 때 이동은 기록만 하고 실행하지 않는다. 명령마다 `ok` 줄을 낸다.
   - `mirobot.arm_setting(cfg: dict, arm: str, key: str, default=None)`: `cfg["arms"][arm][key]` → `cfg[key]` → `default` 순서로 처음 None이 아닌 값.
   - `mirobot.arm_for_controller(cfg: dict, controller: str) -> str | None`: `controller`가 그 이름인 첫 팔.
   - `mirobot.Arm.goto(self, target: dict, safe_z: float, feed: int)`: `move_to` 세 번(지금 자리 Z를 `max(z, safe_z)`로 → 목표 위 `max(target z, safe_z)` → 목표). 지금 자리는 `self.status()["pose"]`.
@@ -108,11 +110,16 @@ class SettingsTest(unittest.TestCase):
 
     def test_fake_serial_status_and_belt(self):
         clock = FakeClock(); ser = FakeSerial(clock)
-        ser.write(b"M21 G91 G01 D-10.00 F900\r\n"); ser.write(b"?\r\n")
+        ser.write(b"M21 G91 G01 D-10.00 F900\r\n"); ser.write(b"M20 G91 G01 X5.00 Y0.00 Z0.00 A0 B0 C0.00 F2000\r\n")
+        ser.write(b"?\r\n")
         status = mb.parse_status(ser.read(4096).decode().splitlines()[-1])
-        self.assertEqual(status["state"], "Run"); self.assertAlmostEqual(status["d"], -10.0)
-        clock.advance(1.0); ser.write(b"?\r\n")
-        self.assertEqual(mb.parse_status(ser.read(4096).decode().splitlines()[-1])["state"], "Idle")
+        self.assertEqual(status["state"], "Run"); self.assertAlmostEqual(status["d"], 0.0)   # 아직 첫 줄 실행 중
+        clock.advance(0.7); ser.write(b"?\r\n")
+        status = mb.parse_status(ser.read(4096).decode().splitlines()[-1])
+        self.assertAlmostEqual(status["d"], -10.0); self.assertAlmostEqual(status["pose"]["x"], 198.67)  # 팔은 그 뒤
+        clock.advance(0.3); ser.write(b"?\r\n")
+        status = mb.parse_status(ser.read(4096).decode().splitlines()[-1])
+        self.assertEqual(status["state"], "Idle"); self.assertAlmostEqual(status["pose"]["x"], 203.67)
 
     def test_second_open_of_same_port_fails(self):
         master, slave = os.openpty()
@@ -181,7 +188,7 @@ class PlanJobTest(unittest.TestCase):
         self.assertEqual(steps[0], ("hold", "line2"))
         self.assertEqual(sum(st[0] == "hold" for st in steps), 1)
         same = cj.plan_job(dict(cmd, place={"name": "roller"}), HERE, S, poses, CALIB, "line1")
-        self.assertNotIn("hold", [st[0] for st in same])          # 자기 벨트는 노드 안 번갈이로 끝난다
+        self.assertNotIn("hold", [st[0] for st in same])          # 자기 벨트는 잡지 않는다(펌웨어가 차례로 실행)
 
     def test_rejections(self):
         pick = {"op": "pick_place", "pick": {"x": 230.0, "y": 10.0, "z": 55.0}, "place": {"name": "rework"}}
@@ -243,16 +250,16 @@ class PlanJobTest(unittest.TestCase):
 - Produces:
   - `conveyor.belt_chunk(value: int, state: str, position: float, target: float | None, direction: int) -> tuple[bytes | None, float | None, int]` — 보낼 명령(없으면 None), 새 target, 새 direction. 지금 `_step`의 계산 그대로.
   - `CellController(ser, line: str, arm: str | None, load_cfg, load_poses, load_calib, clock=time.time)` — `load_*`는 인자 없는 함수(작업마다 다시 읽는다). `arm`이 None이면 팔 명령은 모두 거절. `plan_job`에는 `own_line=line`을 넘긴다.
-    - 벨트 잡기, 자기 벨트 쪽: `hold(holder: str)`(잡기 요청. 받을 때마다 1.5초 기한을 새로 연다), `release(holder: str)`, `hold_state() -> {"line", "held_by": list[str], "stopped": bool}`. 잡힌 동안은 팔 작업 중과 같다: `value=0`, `speed`/`move`는 `"deferred"`로 마지막 것만 들고 있다가 모든 잡기가 풀리면 적용, `stop`은 바로. 잡히는 순간 돌던 속도는 들고 있는 값이 된다(자동 정렬 노드는 속도를 다시 보내지 않으니, 풀리면 원래대로 돌아야 한다). 그 사이 새 명령이 오면 그것으로 바뀐다. `stopped`는 `value == 0`, 보낼 벨트 이동 없음, D축 위치가 0.3초 동안 그대로일 때 True.
+    - 벨트 잡기, 자기 벨트 쪽: `hold(holder: str)`(잡기 요청. 받을 때마다 1.5초 기한을 새로 연다), `release(holder: str)`, `hold_state() -> {"line", "held_by": list[str], "stopped": bool}`. 잡힌 동안: `value=0`, `speed`/`move`는 `"deferred"`로 마지막 것만 들고 있다가 모든 잡기가 풀리면 적용, `stop`은 바로. 잡히는 순간 돌던 속도는 들고 있는 값이 된다(자동 정렬 노드는 속도를 다시 보내지 않으니, 풀리면 원래대로 돌아야 한다). 그 사이 새 명령이 오면 그것으로 바뀐다. `stopped`는 `value == 0`, 보낼 벨트 이동 없음, D축 위치가 0.3초 동안 그대로일 때 True.
     - 벨트 잡기, 남의 벨트 쪽: 노드가 넣어 주는 두 함수 `request_hold(line, holder, on: bool)`와 `foreign_held(line, holder) -> bool`(기본값은 각각 아무것도 안 함, 늘 False). `("hold", line)` 단계는 `request_hold(line, arm, True)`를 부르고 `foreign_held`가 True가 되면 끝난다. 작업이 도는 동안 잡은 라인마다 0.5초마다 `request_hold(..., True)`를 다시 부른다. 2.0초 안에 True가 안 되면 작업 실패 "벨트 <line>을 세우지 못했다(그 라인의 노드가 떠 있는지 본다)". 작업이 끝나면(성공·실패·멈춤·`halted`·`close()`) 잡았던 라인마다 `request_hold(..., False)`.
     - `tick()` — 한 번: `?` 쓰기 → 읽기 → 상태·메시지 갱신 → 팔 단계 진행 → (작업 없을 때) 벨트 한 칸.
     - `start()` / `close()` — `tick()`을 0.05초마다 도는 스레드. `close()`는 스레드를 멈추고 포트를 닫는다. 벨트는 세우되(`value=0`) 흡착·팔에는 아무것도 보내지 않는다.
-    - 벨트: `speed(v) -> str`, `stop() -> str`, `home() -> str`, `move(mm, feed=900) -> str`, `.position`, `.moving`, `.state`. 답은 `ExboxConveyor`와 같은 말(`"ok"`, `"alarm"`, `"hold"`, `"home"`, `""`)에 `"deferred"`(팔 작업 중이라 끝난 뒤 적용)와 `"busy"`(팔 작업 중 `home`)를 더한다.
+    - 벨트: `speed(v) -> str`, `stop() -> str`, `home() -> str`, `move(mm, feed=900) -> str`, `.position`, `.moving`, `.state`. 답은 `ExboxConveyor`와 같은 말(`"ok"`, `"alarm"`, `"hold"`, `"home"`, `""`)에 `"deferred"`(다른 팔이 이 벨트를 잡고 있어 풀린 뒤 적용)와 `"busy"`(팔 작업 중 `home`)를 더한다.
     - 팔: `submit(cmd: dict) -> str | None`(None이면 받음, 문자열이면 거절 이유. 거절도 `done`에 남긴다), `arm_state() -> dict`, `pop_done() -> list[dict]`.
     - `arm_state()` 칸: `arm`, `state`(상태 줄 그대로. 작업 중이면 `"Run"`, 포트 오류면 `"Disconnected"`, 답이 1초 넘게 없으면 `"NoReply"`), `pose`, `joints`, `d`, `pump`, `job`(`{"id","op","step","steps"}` 또는 None), `halted`, `log`(`[[번호, 줄], …]` 최근 20개, 번호는 계속 오른다).
     - `done` 사전: `{"id", "op", "ok": bool, "reason": str}`.
-  - 단계 실행 규칙: `move`/`jog`/`jog_joint`/`home`은 보낸 뒤 `GRACE_SEC`(0.4초)가 지나고 `Idle`이면 끝. `home`은 보낸 뒤 상태를 `"Home"`으로 두고 실제 상태 줄이 `Idle`일 때 끝. `pump`는 `Idle`을 확인하고 보낸 뒤 바로 끝. `sleep`은 시계로. `resume`은 `~`(줄바꿈 없이)를 보내고 상태가 `Hold`가 아니게 되면 끝, 1.5초 넘게 `Hold`면 실패 "풀리지 않았다".
-  - 번갈이: 작업은 벨트 `value == 0`, 보낼 벨트 이동 없음, 상태 `Idle`일 때만 받는다(아니면 "벨트가 움직이는 중"). 작업 중 `speed`/`move`는 마지막 것 하나만 들고 있다가 작업이 끝나면(성공·실패·멈춤 모두) 적용. `stop`은 들고 있던 것을 버리고 바로 `value=0`.
+  - 단계 실행 규칙: `move`/`jog`/`jog_joint`는 보낼 때 목표(절대 좌표, 상대 이동이면 보낼 때의 좌표 + 이동량, 관절이면 관절 각도)를 정해 두고 **도착**(Global Constraints)하면 끝. 0.4초 뒤 `Idle`인데 도착하지 않았으면 실패 "목표에 닿지 않았다: <컨트롤러 오류 줄>", 예상 시간 + 5초가 지나도 실패 "시간 안에 닿지 않았다". `home`은 보낸 뒤 상태를 `"Home"`으로 두고 실제 상태 줄이 `Idle`일 때 끝. `pump`는 앞 단계가 끝났으니 바로 보내고 끝. `sleep`은 시계로. `resume`은 `~`(줄바꿈 없이)를 보내고 상태가 `Hold`가 아니게 되면 끝, 1.5초 넘게 `Hold`면 실패 "풀리지 않았다".
+  - 번갈이 없음: 작업은 벨트가 돌고 있어도 받는다. 작업 중 `speed`/`move`/`stop`도 바로 적용한다(잡힌 벨트만 예외).
   - `{"op": "stop"}`: 남은 단계를 버리고 그 작업은 `ok False, reason "멈춤"`, stop 자신은 `ok True`.
   - `SDing` 줄이 오면 `halted=True`, 진행 중 작업은 실패 처리, 그 뒤로 `?` 말고 쓰지 않는다.
 
@@ -281,16 +288,15 @@ class CellCoreTest(unittest.TestCase):
         self.assertEqual(ctrl.pop_done(), [{"id": "a", "op": "pick_place", "ok": True, "reason": ""}])
         self.assertEqual(ser.pump, 0)
 
-    def test_pump_waits_for_idle(self):
-        run(ctrl, clock, 0.2)
-        ctrl.submit({"id": "p", "op": "pick_place", "pick": {"x": 230.0, "y": 10.0, "z": 55.0},
-                     "place": {"name": "rework"}})
-        while not any("Z55.00" in c for c in ser.log):
-            run(ctrl, clock, 0.05)
-        self.assertEqual(ser.state, "Run")                       # 가짜 시리얼은 0.2초 동안 Run
-        self.assertNotIn("M3 S1000", ser.log)
-        run(ctrl, clock, 1.0)
-        self.assertIn("M3 S1000", ser.log)
+    def test_pump_waits_for_arrival_while_belt_runs(self):
+        run(ctrl, clock, 0.2); ctrl.speed(40); run(ctrl, clock, 0.5)       # 벨트가 도는 중
+        self.assertIsNone(ctrl.submit({"id": "p", "op": "pick_place", "pick": {"x": 230.0, "y": 10.0, "z": 55.0},
+                                       "place": {"name": "rework"}}))      # 벨트가 돌아도 받는다
+        run(ctrl, clock, 20.0)
+        pose_at_pump = next(p for c, p in ser.history if c == "M3 S1000")
+        self.assertAlmostEqual(pose_at_pump["z"], 55.0, places=1)         # pick 높이에 도착한 뒤에만 흡착
+        self.assertTrue(ctrl.pop_done()[0]["ok"])
+        self.assertTrue(any(c.startswith("M21 G91 G01 D") for c, _ in ser.history[-20:]))  # 벨트는 계속 돈다
 
     def test_second_job_rejected_while_busy(self):
         run(ctrl, clock, 0.2)
@@ -299,20 +305,19 @@ class CellCoreTest(unittest.TestCase):
         run(ctrl, clock, 2.0)
         self.assertEqual(sum(c.startswith("M20 G91") for c in ser.log), 1)
 
-    def test_belt_deferred_during_job_and_stop_immediate(self):
+    def test_belt_commands_apply_during_job(self):
         run(ctrl, clock, 0.2)
-        ctrl.submit({"id": "1", "op": "move", "name": "rework"})
-        self.assertEqual(ctrl.speed(40), "deferred")
-        self.assertEqual(ctrl.move(-30.0), "deferred")           # 마지막 것만 남는다
-        n_belt = sum(c.startswith("M21") for c in ser.log)
-        run(ctrl, clock, 5.0)
-        belt = [c for c in ser.log if c.startswith("M21")][n_belt:]
-        self.assertEqual(belt, ["M21 G91 G01 D-30.00 F900"])
-        self.assertEqual(ctrl.speed(40), "ok"); self.assertEqual(ctrl.stop(), "ok")
+        ctrl.submit({"id": "1", "op": "move", "name": "rework"}); run(ctrl, clock, 0.1)
+        self.assertEqual(ctrl.move(-30.0), "ok")                 # 작업 중에도 바로
+        run(ctrl, clock, 0.2)
+        self.assertIn("M21 G91 G01 D-30.00 F900", ser.log)
+        self.assertEqual(ctrl.stop(), "ok")
 
-    def test_job_rejected_while_belt_runs(self):
-        run(ctrl, clock, 0.2); ctrl.speed(40); run(ctrl, clock, 0.5)
-        self.assertIn("벨트", ctrl.submit({"id": "1", "op": "jog", "dx": 5.0}))
+    def test_rejected_move_fails_job_with_controller_line(self):
+        run(ctrl, clock, 0.2); ser.reject_next = "Error,A102,Soft limit:X"
+        ctrl.submit({"id": "r", "op": "jog", "dx": 300.0}); run(ctrl, clock, 1.0)
+        done = ctrl.pop_done()[0]
+        self.assertFalse(done["ok"]); self.assertIn("Soft limit", done["reason"])
 
     def test_sding_halts(self):
         run(ctrl, clock, 0.2); ser.sding = True
@@ -399,12 +404,11 @@ class CellCoreTest(unittest.TestCase):
         self.assertEqual(cmd, b"M21 G91 G01 D4.00 F960\r\n"); self.assertEqual((target, direction), (4.0, 1))
 ```
 
-`test_pump_waits_for_idle`의 `...`는 시험 작성자가 위 주석대로 채운다(단계 하나: 이동을 보낸 직후 0.3초 시점 로그 검사).
 
 - [ ] **Step 2: 실패 확인** — 기대: `ModuleNotFoundError: cell_core`.
 - [ ] **Step 3: `conveyor.belt_chunk()`를 빼고 `ExboxConveyor._step`이 부르게 고친 뒤, `cell_core.CellController` 구현.** 시리얼은 `tick()` 안에서만 만진다(`submit`/`speed` 등은 잠금 아래 요청만 남긴다). `tick()`에서 `serial.SerialException`이 나면 `Disconnected`로 두고 스레드를 끝낸다. `close()`는 스레드를 멈춘 뒤 포트를 닫는다(스레드가 없으면 바로 닫는다).
 - [ ] **Step 4: 통과 확인** — Task 1~3 시험 모두 `OK`. `python3 conveyor.py --help`가 그대로 뜨는지도 본다.
-- [ ] **Step 5: 커밋** — "포트 하나에서 벨트와 팔 작업을 번갈아 돌리는 CellController를 더한다."
+- [ ] **Step 5: 커밋** — "포트 하나에서 벨트와 팔 작업을 같이 돌리고, 팔 단계는 목표 도착으로 넘기는 CellController를 더한다."
 
 ---
 
@@ -417,7 +421,7 @@ class CellCoreTest(unittest.TestCase):
 - Consumes: `CellController`, `cell_jobs.settings`, `arm_calib.load/calib_path`, `devices`, `mirobot.load_config/open_serial`, `arm_teleop.load_poses`.
 - Produces:
   - `CellNode(controller: CellController, arm: str | None, pause_sec: float = 0.0)` — rclpy `Node` 이름 `"cell"`. 토픽은 스펙과 같다:
-    - 상대 이름(라인 namespace 아래): 구독 `conveyor/speed` Int32, `conveyor/stop` Empty, `conveyor/home` Empty, `conveyor/move` Float32, `blocks` String; 발행 `conveyor/state` Int32, `conveyor/position` Float32, `conveyor/moving` Bool. 동작과 로그 문구는 `conveyor_node.py`와 같고, `"deferred"`는 "팔 작업 중이라 끝난 뒤 적용한다", `"busy"`는 "팔 작업 중에는 원점 복귀를 보내지 않는다".
+    - 상대 이름(라인 namespace 아래): 구독 `conveyor/speed` Int32, `conveyor/stop` Empty, `conveyor/home` Empty, `conveyor/move` Float32, `blocks` String; 발행 `conveyor/state` Int32, `conveyor/position` Float32, `conveyor/moving` Bool. 동작과 로그 문구는 `conveyor_node.py`와 같고, `"deferred"`는 "다른 팔이 이 벨트를 잡고 있어 풀린 뒤 적용한다", `"busy"`는 "팔 작업 중에는 원점 복귀를 보내지 않는다".
     - 절대 이름(`arm`이 있을 때): 발행 `/<arm>/state` String(JSON, `arm_state()`), `/<arm>/done` String(JSON); 구독 `/<arm>/cmd` String(JSON). JSON이 깨졌거나 `id`·`op`가 없으면 `done`에 `ok False, reason "명령 형식"`.
     - 벨트 잡기(모든 컨트롤러 노드가 같이 쓰는 절대 이름): 구독·발행 `/cell/belt_hold` String `{"line", "holder", "on": bool}` — 자기 `line`이면 `controller.hold/release`, `controller.request_hold`는 이 토픽으로 발행. 발행 `/cell/belt_hold_state` String(`hold_state()`) 0.2초마다; 구독해서 라인마다 마지막 상태와 받은 시각을 둔다. `controller.foreign_held(line, holder)`는 그 라인 상태가 0.5초 안에 왔고, `holder`가 `held_by`에 있고, `stopped`일 때 True.
   - 실행: `python3 cell_node.py --ros-args -p controller:=ctrl2 -p line:=line1 [-p arm:=arm2] [-p pause_sec:=0.0]`. `line`을 비우면 `devices.line_for_controller(controller)`로 정한다. `arm`을 비우면 `arms.json`에서 그 컨트롤러의 팔을 찾고(`arm_for_controller`), `arm:=none`이면 팔 없이 벨트만. `load_calib`은 `devices.line_for_controller(controller)`의 카메라로 `calib-<arm>-<camera>.json`을 읽는다.
@@ -697,7 +701,7 @@ class LinePartsTest(unittest.TestCase):
 
 - [ ] **Step 2: 실패 확인** — 기대: `ModuleNotFoundError: cell_check`.
 - [ ] **Step 3: `cell_check.py`와 `cell.sh` 구현, 문서 작성.**
-  - `arm.md` 새 절: 띄우기(`./cell.sh`, `./cell.sh lines:=line1,line2`), 칸 배치, 팔 칸 `u → y`/`h → y`, `arm_cmd.py` 사용 예와 `pick-z` 기록 순서, `calib_arm.py --ros`, 팔 토픽과 JSON 칸, 팔·벨트 번갈이 규칙, 집어서 놓기 단계.
+  - `arm.md` 새 절: 띄우기(`./cell.sh`, `./cell.sh lines:=line1,line2`), 칸 배치, 팔 칸 `u → y`/`h → y`, `arm_cmd.py` 사용 예와 `pick-z` 기록 순서, `calib_arm.py --ros`, 팔 토픽과 JSON 칸, 벨트 잡기 규칙(번갈이는 없음), 집어서 놓기 단계.
   - `arm.md` "다음 단계"의 "라인 연결…검토한다" 줄을 이 절을 가리키게 고친다.
   - `README.md`의 팔 문단에 "셀 전체는 `cell.sh`(arm.md)"를 한 줄 더한다.
 - [ ] **Step 4: 통과 확인** — 단위 시험 `OK`, `bash -n cell.sh` 오류 없음, 장치 없이 `python3 cell_check.py lines:=line1`이 무엇이 없는지 찍고 1로 끝난다(포트를 열지 않는다).
@@ -713,7 +717,7 @@ class LinePartsTest(unittest.TestCase):
 - [ ] **Step 2:** 팔이 서 있을 때 벨트 칸에서 벨트를 돌리고 세운다.
 - [ ] **Step 3:** 팔 칸에서 조그 한 칸, 저장한 자리로 가기(`g`). 그 전에 팔마다 `t`로 안전 높이, `arms.json`에 `z_min_mm`을 Lee와 정한다.
 - [ ] **Step 4:** 블럭 하나로 `arm_cmd.py <팔> pick-z`(컵 끝을 블럭 윗면에 대 둔 상태) → `arm_cmd.py <팔> pick 블럭 place <자리>`. `feed_mm_min`은 처음에 1000 이하로.
-- [ ] **Step 5:** 팔 작업 중 벨트 키를 눌러, 작업이 끝난 뒤에 벨트가 움직이는지.
+- [ ] **Step 5:** 같은 컨트롤러의 벨트를 돌린 채 팔에 이동을 시켜, 둘이 어떻게 움직이는지 본다(펌웨어가 차례로 실행해 벨트가 멈칫하는지, 같이 움직이는지). 결과를 `arm.md`에 적는다. 같이 움직인다면 롤러 벨트 위에 놓을 때도 벨트를 잡아야 하니 Lee와 규칙을 다시 정한다.
 - [ ] **Step 5b:** `./cell.sh lines:=line1,line2`로 두 라인을 띄우고, arm2의 다각형 놓는 자리를 `arm_cmd.py arm2 tag <자리> line2`로 표시한 뒤, 다각형 벨트를 돌려 둔 채 arm2에 그 자리로 놓기를 시킨다. 벨트가 먼저 서고, 작업이 끝나면 원래 속도로 다시 도는지 본다.
 - [ ] **Step 6:** `calib_arm.py --ros --arm <팔>`로 점 몇 개를 모으며 rqt 화면이 나오는지.
 - [ ] **Step 7:** 커밋 규칙대로 `arm.md` 기록을 커밋한다.
