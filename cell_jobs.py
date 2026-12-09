@@ -1,0 +1,178 @@
+"""팔 명령(/armN/cmd의 JSON)을 단계 목록으로 바꾸고 높이·보정 범위를 검사한다.
+
+ROS도 시리얼도 쓰지 않는 순수 계산이다. 단계를 실제로 보내는 일은 cell_node가 한다.
+단계 형식:
+  ("hold", line)                    다른 컨트롤러의 벨트 잡기
+  ("move", pose, feed)              절대 직선 이동(x y z a b c)
+  ("jog", dx, dy, dz, dc, feed)     상대 이동
+  ("jog_joint", joint, deg, feed)   관절 하나 상대 회전
+  ("pump", "on" | "off" | "blow")
+  ("sleep", sec)
+  ("home",), ("resume",)
+"""
+import arm_calib
+import mirobot as mb
+
+DEFAULT_JOINT_FEED = 600
+
+
+class JobRejected(Exception):
+    """str(exc)가 사람이 읽을 거절 이유다."""
+
+
+def settings(cfg, arm):
+    """그 팔의 높이·속도 설정. 팔 칸 → 맨 위 → 처음 값 차례다."""
+    def get(key, default=None):
+        return mb.arm_setting(cfg, arm, key, default)
+    return {
+        "safe_z_mm": get("safe_z_mm"),
+        "z_min_mm": get("z_min_mm"),
+        "feed_mm_min": get("feed_mm_min", 2000),
+        "approach_mm": get("approach_mm", 20.0),
+        "slow_feed_mm_min": get("slow_feed_mm_min", 600),
+        "grip_wait_sec": get("grip_wait_sec", 0.5),
+        "pick_z_mm": get("pick_z_mm"),          # 숫자이거나 부품 이름별 사전. 풀지 않는다
+        "joint_feed_deg_min": get("joint_feed_deg_min", DEFAULT_JOINT_FEED),
+    }
+
+
+def _ready(status, allow_alarm=False):
+    """보내도 되면 None, 아니면 거절 이유 (arm_teleop.Teleop.ready()와 같은 말)."""
+    if status is None:
+        return "팔이 답하지 않는다"
+    state = status["state"]
+    if state == "Alarm" and not allow_alarm:
+        return "Alarm이다. 팔 주변을 비우고 h → y로 원점 복귀부터 한다"
+    if state == "Hold":
+        return ("Hold(일시 정지)다. 이때 보낸 명령은 쌓였다가 풀리는 순간 실행되니 보내지 않는다."
+                " u로 일시 정지를 푼다(쌓인 명령이 실행된다)")
+    if state in mb.BLOCKED and not (allow_alarm and state == "Alarm"):
+        return "%s 중이라 받지 않는다" % state
+    return None
+
+
+def _need(s, key, label, hint=None):
+    if s.get(key) is None:
+        raise JobRejected("%s이(가) 없다. config/arms.json의 %s" % (label, hint or key))
+    return s[key]
+
+
+def _check_z(s, z, what):
+    z_min = _need(s, "z_min_mm", "Z 하한")
+    if z < z_min:
+        raise JobRejected("%s의 Z %.1f mm가 하한 %.1f mm 아래다" % (what, z, z_min))
+
+
+def _full_pose(x, y, z, c):
+    return {"x": x, "y": y, "z": z, "a": 0.0, "b": 0.0, "c": c}
+
+
+def _spot(spec, status, s, poses, calib, label):
+    """pick·place 한 곳을 (pose, belt)로 푼다. 좌표는 보정 범위 안이어야 한다."""
+    if "name" in spec:
+        saved = poses.get(spec["name"])
+        if saved is None:
+            raise JobRejected("%s 자리 '%s'가 저장돼 있지 않다" % (label, spec["name"]))
+        pose = dict(saved["pose"])
+        return pose, saved.get("belt", spec.get("belt"))
+    x, y, z = spec["x"], spec["y"], spec["z"]
+    if calib is None:
+        raise JobRejected("%s 좌표를 쓰려면 이 팔의 보정 파일이 있어야 한다(보정 없음)" % label)
+    if not arm_calib.trusted(calib, x, y):
+        raise JobRejected("%s 좌표 (%.1f, %.1f)가 보정 범위 밖이다" % (label, x, y))
+    return _full_pose(x, y, z, status["pose"]["c"]), spec.get("belt")
+
+
+def _holds(belts, own_line):
+    out = []
+    for belt in belts:
+        if belt and belt != own_line and ("hold", belt) not in out:
+            out.append(("hold", belt))
+    return out
+
+
+def _lift_over(status, s, pose, feed):
+    """지금 XY에서 안전 높이로 올라 → 목표 XY 위로 → 목표 높이로 내린다."""
+    safe = _need(s, "safe_z_mm", "안전 높이")
+    _check_z(s, pose["z"], "목표")
+    _check_z(s, safe, "안전 높이")
+    now = status["pose"]
+    return [("move", _full_pose(now["x"], now["y"], safe, now["c"]), feed),
+            ("move", dict(pose, z=safe), feed),
+            ("move", dict(pose), feed)]
+
+
+def _plan_move(cmd, status, s, poses, own_line):
+    belt = None
+    if "name" in cmd:
+        if cmd["name"] not in poses:
+            raise JobRejected("자리 '%s'가 저장돼 있지 않다" % cmd["name"])
+        saved = poses[cmd["name"]]
+        pose, belt = dict(saved["pose"]), saved.get("belt")
+    else:
+        p = cmd["pose"]
+        pose = {"x": p["x"], "y": p["y"], "z": p["z"], "a": p.get("a", 0.0),
+                "b": p.get("b", 0.0), "c": p.get("c", status["pose"]["c"])}
+    return _holds([belt], own_line) + _lift_over(status, s, pose, s["feed_mm_min"])
+
+
+def _plan_pick_place(cmd, status, s, poses, calib, own_line):
+    _need(s, "safe_z_mm", "안전 높이")
+    _need(s, "z_min_mm", "Z 하한")
+    pick, pick_belt = _spot(cmd["pick"], status, s, poses, calib, "pick")
+    place, place_belt = _spot(cmd["place"], status, s, poses, calib, "place")
+    safe, fast = s["safe_z_mm"], s["feed_mm_min"]
+    slow, up = s["slow_feed_mm_min"], s["approach_mm"]
+    for pose, what in ((pick, "pick"), (place, "place")):
+        _check_z(s, pose["z"], what)
+    _check_z(s, safe, "안전 높이")
+    now = status["pose"]
+    steps = _holds([pick_belt, place_belt], own_line)
+    steps += [("move", _full_pose(now["x"], now["y"], safe, now["c"]), fast),
+              ("move", dict(pick, z=safe), fast),
+              ("move", dict(pick, z=pick["z"] + up), fast),
+              ("move", dict(pick), slow),
+              ("pump", "on"), ("sleep", s["grip_wait_sec"]),
+              ("move", dict(pick, z=safe), fast),
+              ("move", dict(place, z=safe), fast),
+              ("move", dict(place, z=place["z"] + up), fast),
+              ("move", dict(place), slow),
+              ("pump", "blow"), ("sleep", s["grip_wait_sec"]), ("pump", "off"),
+              ("move", dict(place, z=safe), fast)]
+    return steps
+
+
+def plan_job(cmd, status, s, poses, calib, own_line):
+    op = cmd.get("op")
+    if op not in ("jog", "jog_joint", "move", "pump", "pick_place", "home", "resume"):
+        raise JobRejected("모르는 명령 '%s'" % op)
+    if op == "resume":
+        if status is None:
+            raise JobRejected("팔이 답하지 않는다")
+        if status["state"] != "Hold":
+            raise JobRejected("일시 정지 풀기는 Hold일 때만 보낸다(지금 %s)" % status["state"])
+        return [("resume",)]
+    why = _ready(status, allow_alarm=(op == "home"))
+    if why is not None:
+        raise JobRejected(why or "움직이는 중이라 받지 않는다")
+    if op == "home":
+        return [("home",)]
+    if op == "pump":
+        mode = cmd.get("mode")
+        if mode not in ("on", "off", "blow"):
+            raise JobRejected("모르는 펌프 모드 '%s'(on, off, blow)" % mode)
+        return [("pump", mode)]
+    if op == "jog":
+        d = [float(cmd.get(k, 0.0)) for k in ("dx", "dy", "dz", "dc")]
+        if s.get("z_min_mm") is not None and d[2] < 0 and status["pose"]["z"] + d[2] < s["z_min_mm"]:
+            raise JobRejected("Z가 하한 %.1f mm 아래로 간다. config/arms.json의 z_min_mm" % s["z_min_mm"])
+        return [("jog", d[0], d[1], d[2], d[3], s["feed_mm_min"])]
+    if op == "jog_joint":
+        joint = cmd.get("joint")
+        if joint not in range(1, 7):
+            raise JobRejected("관절 번호 %s는 1~6이어야 한다" % joint)
+        feed = s.get("joint_feed_deg_min") or DEFAULT_JOINT_FEED
+        return [("jog_joint", joint, float(cmd["deg"]), feed)]
+    if op == "move":
+        return _plan_move(cmd, status, s, poses, own_line)
+    return _plan_pick_place(cmd, status, s, poses, calib, own_line)

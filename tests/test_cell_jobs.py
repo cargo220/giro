@@ -1,0 +1,88 @@
+import unittest
+
+import cell_jobs as cj
+
+S = {"safe_z_mm": 150.0, "z_min_mm": 40.0, "feed_mm_min": 2000, "approach_mm": 20.0,
+     "slow_feed_mm_min": 600, "grip_wait_sec": 0.5, "pick_z_mm": 55.0}
+HERE = {"state": "Idle", "pose": {"x": 200.0, "y": 0.0, "z": 100.0, "a": 0.0, "b": 0.0, "c": 10.0}, "pump": 0}
+POSES = {"rework": {"pose": {"x": 150.0, "y": 120.0, "z": 70.0, "a": 0.0, "b": 0.0, "c": 0.0}}}
+CALIB = {"fit": {"range": {"x": [180.0, 280.0], "y": [-60.0, 60.0]}}}
+
+
+class PlanJobTest(unittest.TestCase):
+    def test_pick_place_sequence(self):
+        steps = cj.plan_job({"op": "pick_place", "pick": {"x": 230.0, "y": 10.0, "z": 55.0},
+                             "place": {"name": "rework"}}, HERE, S, POSES, CALIB, "line1")
+        kinds = [st[0] for st in steps]
+        self.assertEqual(kinds, ["move", "move", "move", "move", "pump", "sleep", "move",
+                                 "move", "move", "move", "pump", "sleep", "pump", "move"])
+        z = [st[1]["z"] for st in steps if st[0] == "move"]
+        self.assertEqual(z, [150.0, 150.0, 75.0, 55.0, 150.0, 150.0, 90.0, 70.0, 150.0])
+        self.assertEqual(steps[3][2], 600)                       # pick 높이로는 느리게
+        self.assertEqual([st[1] for st in steps if st[0] == "pump"], ["on", "blow", "off"])
+        self.assertEqual(steps[1][1]["c"], 10.0)                 # 좌표 pick은 지금 C를 유지, A B는 0
+
+    def test_foreign_belt_spot_starts_with_hold(self):
+        poses = dict(POSES, poly_drop={"pose": dict(POSES["rework"]["pose"], x=170.0), "belt": "line2"},
+                     roller={"pose": dict(POSES["rework"]["pose"], x=160.0), "belt": "line1"})
+        cmd = {"op": "pick_place", "pick": {"x": 230.0, "y": 10.0, "z": 55.0, "belt": "line1"}, "place": {"name": "poly_drop"}}
+        steps = cj.plan_job(cmd, HERE, S, poses, CALIB, "line1")
+        self.assertEqual(steps[0], ("hold", "line2"))
+        self.assertEqual(sum(st[0] == "hold" for st in steps), 1)
+        same = cj.plan_job(dict(cmd, place={"name": "roller"}), HERE, S, poses, CALIB, "line1")
+        self.assertNotIn("hold", [st[0] for st in same])          # 자기 벨트는 잡지 않는다(펌웨어가 차례로 실행)
+
+    def test_rejections(self):
+        pick = {"op": "pick_place", "pick": {"x": 230.0, "y": 10.0, "z": 55.0}, "place": {"name": "rework"}}
+        cases = [
+            (pick, dict(S, z_min_mm=None), CALIB, "하한"),
+            (pick, dict(S, safe_z_mm=None), CALIB, "안전 높이"),
+            (pick, S, None, "보정"),
+            (dict(pick, pick={"x": 400.0, "y": 10.0, "z": 55.0}), S, CALIB, "보정 범위"),
+            (dict(pick, pick={"x": 230.0, "y": 10.0, "z": 30.0}), S, CALIB, "하한"),
+            (dict(pick, place={"name": "없는자리"}), S, CALIB, "자리"),
+            ({"op": "jog", "dz": -70.0}, S, CALIB, "하한"),
+            ({"op": "fly"}, S, CALIB, "모르는"),
+        ]
+        for cmd, s, calib, word in cases:
+            with self.assertRaises(cj.JobRejected) as ctx:
+                cj.plan_job(cmd, HERE, s, POSES, calib, "line1")
+            self.assertIn(word, str(ctx.exception))
+
+    def test_jog_joint(self):
+        steps = cj.plan_job({"op": "jog_joint", "joint": 2, "deg": -5.0}, HERE, S, POSES, None, "line1")
+        self.assertEqual(steps, [("jog_joint", 2, -5.0, 600)])
+        with self.assertRaises(cj.JobRejected):
+            cj.plan_job({"op": "jog_joint", "joint": 7, "deg": 5.0}, HERE, S, POSES, None, "line1")
+
+    def test_jog_allowed_without_z_min(self):
+        steps = cj.plan_job({"op": "jog", "dz": -70.0}, HERE, dict(S, z_min_mm=None), POSES, None, "line1")
+        self.assertEqual(steps, [("jog", 0.0, 0.0, -70.0, 0.0, 2000)])
+
+    def test_move_by_name_goes_via_safe_z(self):
+        steps = cj.plan_job({"op": "move", "name": "rework"}, HERE, S, POSES, None, "line1")
+        self.assertEqual([st[1]["z"] for st in steps], [150.0, 150.0, 70.0])
+
+    def test_state_gates(self):
+        for state, op, word in [("Hold", "home", "Hold"), ("Idle", "resume", "Hold일 때만"),
+                                ("Alarm", "move", "Alarm"), ("Hold", "jog", "Hold")]:
+            with self.assertRaises(cj.JobRejected) as ctx:
+                cj.plan_job({"op": op, "name": "rework"}, dict(HERE, state=state), S, POSES, None, "line1")
+            self.assertIn(word, str(ctx.exception))
+        self.assertEqual(cj.plan_job({"op": "home"}, dict(HERE, state="Alarm"), S, POSES, None, "line1"), [("home",)])
+        with self.assertRaises(cj.JobRejected):
+            cj.plan_job({"op": "move", "name": "rework"}, None, S, POSES, None, "line1")   # 답 없음
+
+
+class SettingsTest(unittest.TestCase):
+    def test_defaults_and_arm_override(self):
+        cfg = {"safe_z_mm": 150.0, "arms": {"arm1": {"z_min_mm": 40.0, "pick_z_mm": {"": 55.0, "cyl": 60.0}}}}
+        s = cj.settings(cfg, "arm1")
+        self.assertEqual((s["safe_z_mm"], s["z_min_mm"]), (150.0, 40.0))
+        self.assertEqual((s["approach_mm"], s["slow_feed_mm_min"], s["grip_wait_sec"]), (20.0, 600, 0.5))
+        self.assertEqual(s["pick_z_mm"], {"": 55.0, "cyl": 60.0})
+        self.assertIsNone(cj.settings({}, "arm1")["pick_z_mm"])
+
+
+if __name__ == "__main__":
+    unittest.main()
