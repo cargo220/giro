@@ -408,6 +408,21 @@ python3 calib_arm.py --arm arm2 --ros
 
 근거는 `config/arm_poses.json`의 `arm2/roller`(롤러 위 머플러 윗면에 컵을 댄 자리)와 `config/calib-arm2-cam1-cyl.json`(arm2·cam1 원기둥 보정)이다. arm2는 ctrl2 허브 자리(`…usb-0:3.4.1`)에 꽂힌 컨트롤러의 팔이라, 아래 팔 컨트롤러는 그 구멍에서 옮기지 않는다. `config/line.yaml`·`line2.yaml`의 벨트·카메라 값(axis, px_per_mm, center)은 1차 블럭 라인에서 잰 값이라, 새 배치에서 자동 정렬(`auto`)을 쓰기 전에 `calibrate_belt.py`로 다시 잰다. 컨트롤러 하나에 벨트 하나라 조종 도구의 벨트 키(`,` `.`)는 그 칸 팔의 컨트롤러로 간다.
 
+### 롤러 회전 분석 `roller_kinematics.py`
+
+롤러는 따로 돌리지 않고 벨트1을 거리(mm)로만 옮긴다(`conveyor/move`, 벨트 키). 롤러 아랫면이 벨트 윗면에 닿아 벨트가 롤러를 돌리고, 롤러가 위에 얹힌 원기둥을 돌린다(2026-12-09 확인). 이 도구는 그때 롤러와 원기둥이 몇 도 도는지 기구학으로 계산한다. 치수는 `config/roller.json`(지금은 CAD 값: 롤러 지름 15 mm ×2, 축 간격 31 mm, 원기둥 지름 36 mm, 미끄럼 0)이다.
+
+```
+python3 roller_kinematics.py geom          # 얹힘 높이 20.25 mm, 접촉 각도 37.4°, 벨트와 원기둥 틈 9.75 mm, 한 바퀴 113.10 mm, 1° 0.314 mm
+python3 roller_kinematics.py belt 9.4      # 벨트 +9.40 mm → 롤러 +71.8°, 원기둥 -29.9°
+python3 roller_kinematics.py deg 90        # 원기둥 +90.0° ← 벨트 -28.27 mm (계획용)
+python3 roller_kinematics.py watch         # 셀이 떠 있을 때 line1의 conveyor/position을 받아 지금까지 돈 각도를 보인다
+```
+
+- 원기둥 각도 = −(1 − 미끄럼) × 벨트 거리 ÷ 원기둥 반지름이다. 롤러 반지름은 식에서 빠진다. 원기둥은 롤러와 반대로 돌아 부호가 반대다.
+- `watch`는 처음 받은 벨트 위치를 0으로 세고, `roller/belt_mm`, `roller/roller_deg`, `roller/cylinder_deg`(Float32, 라인 namespace 아래)로도 내서 `rqt_plot`으로 볼 수 있다. Ctrl+C로 끝내면 합계를 찍는다.
+- 실물에서 벨트를 113.10 mm 옮겨 원기둥이 정확히 한 바퀴 도는지 보고, 덜 돌면 그 비율로 `slip`을, 지름이 다르면 `cylinder_diameter_mm`를 고친다.
+
 ### 실물로 확인할 것
 
 Lee 앞에서 한 단계씩, 처음에는 낮은 속도로 한다. 자동 시험은 가짜 컨트롤러로만 했고 아래는 아직 안 했다.

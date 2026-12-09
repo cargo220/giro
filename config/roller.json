@@ -1,0 +1,8 @@
+{
+  "line": "line1",
+  "roller_diameter_mm": 15.0,
+  "cylinder_diameter_mm": 36.0,
+  "axis_spacing_mm": 31.0,
+  "slip": 0.0,
+  "note": "머플러 롤러 스테이션(Muffler_Roller_Station.SLDASM)의 CAD 값이다. 실측하면 고친다. 롤러 아랫면이 벨트1 윗면에 닿아 벨트가 롤러를 돌린다(2026-12-09 확인). slip은 미끄럼 비율(0이면 미끄럼 없음)이다. 실물로 재면 고친다"
+}
