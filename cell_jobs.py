@@ -10,6 +10,8 @@ ROS도 시리얼도 쓰지 않는 순수 계산이다. 단계를 실제로 보�
   ("sleep", sec)
   ("home",), ("resume",)
 """
+import math
+
 import arm_calib
 import mirobot as mb
 
@@ -51,6 +53,13 @@ def _ready(status, allow_alarm=False):
     return None
 
 
+def _num(value, name):
+    """명령에서 온 숫자. NaN·Infinity나 숫자가 아닌 값은 ValueError(→ 명령 형식 거절)다."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ValueError("%s은(는) 유한한 숫자여야 한다(받은 값 %r)" % (name, value))
+    return float(value)
+
+
 def _need(s, key, label, hint=None):
     if s.get(key) is None:
         raise JobRejected("%s이(가) 없다. config/arms.json의 %s" % (label, hint or key))
@@ -75,7 +84,7 @@ def _spot(spec, status, s, poses, calib, label):
             raise JobRejected("%s 자리 '%s'가 저장돼 있지 않다" % (label, spec["name"]))
         pose = dict(saved["pose"])
         return pose, saved.get("belt", spec.get("belt"))
-    x, y, z = spec["x"], spec["y"], spec["z"]
+    x, y, z = (_num(spec[k], "%s %s" % (label, k)) for k in ("x", "y", "z"))
     if calib is None:
         raise JobRejected("%s 좌표를 쓰려면 이 팔의 보정 파일이 있어야 한다(보정 없음)" % label)
     if not arm_calib.trusted(calib, x, y):
@@ -113,8 +122,9 @@ def _plan_move(cmd, status, s, poses, own_line):
         pose, belt = dict(saved["pose"]), saved.get("belt")
     else:
         p = cmd["pose"]
-        pose = {"x": p["x"], "y": p["y"], "z": p["z"], "a": p.get("a", 0.0),
-                "b": p.get("b", 0.0), "c": p.get("c", status["pose"]["c"])}
+        pose = {"x": _num(p["x"], "x"), "y": _num(p["y"], "y"), "z": _num(p["z"], "z"),
+                "a": _num(p.get("a", 0.0), "a"), "b": _num(p.get("b", 0.0), "b"),
+                "c": _num(p.get("c", status["pose"]["c"]), "c")}
     return _holds([belt], own_line) + _lift_over(status, s, pose, s["feed_mm_min"])
 
 
@@ -176,7 +186,7 @@ def _plan(cmd, status, s, poses, calib, own_line):
             raise JobRejected("모르는 펌프 모드 '%s'(on, off, blow)" % mode)
         return [("pump", mode)]
     if op == "jog":
-        d = [float(cmd.get(k, 0.0)) for k in ("dx", "dy", "dz", "dc")]
+        d = [_num(cmd.get(k, 0.0), k) for k in ("dx", "dy", "dz", "dc")]
         if s.get("z_min_mm") is not None and d[2] < 0 and status["pose"]["z"] + d[2] < s["z_min_mm"]:
             raise JobRejected("Z가 하한 %.1f mm 아래로 간다. config/arms.json의 z_min_mm" % s["z_min_mm"])
         return [("jog", d[0], d[1], d[2], d[3], s["feed_mm_min"])]
@@ -185,7 +195,7 @@ def _plan(cmd, status, s, poses, calib, own_line):
         if joint not in range(1, 7):
             raise JobRejected("관절 번호 %s는 1~6이어야 한다" % joint)
         feed = s.get("joint_feed_deg_min") or DEFAULT_JOINT_FEED
-        return [("jog_joint", joint, float(cmd["deg"]), feed)]
+        return [("jog_joint", joint, _num(cmd["deg"], "deg"), feed)]
     if op == "move":
         return _plan_move(cmd, status, s, poses, own_line)
     return _plan_pick_place(cmd, status, s, poses, calib, own_line)

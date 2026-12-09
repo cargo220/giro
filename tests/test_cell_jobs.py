@@ -106,6 +106,25 @@ class PlanJobTest(unittest.TestCase):
             with self.assertRaises(cj.JobRejected, msg=str(cmd)):
                 cj.plan_job(cmd, HERE, S, POSES, CALIB, "line1")
 
+    def test_non_finite_numbers_are_rejected(self):
+        for bad in (float("nan"), float("inf"), float("-inf")):
+            good = {"x": 230.0, "y": 10.0, "z": 55.0}
+            cases = [
+                {"op": "pick_place", "pick": dict(good, z=bad), "place": {"name": "rework"}},
+                {"op": "pick_place", "pick": dict(good, x=bad), "place": {"name": "rework"}},
+                {"op": "move", "pose": {"x": 200.0, "y": 0.0, "z": bad}},
+                {"op": "move", "pose": {"x": 200.0, "y": 0.0, "z": 90.0, "c": bad}},
+                {"op": "jog", "dz": bad},
+                {"op": "jog", "dx": bad},
+                {"op": "jog_joint", "joint": 1, "deg": bad},
+            ]
+            for cmd in cases:
+                for s in (S, dict(S, z_min_mm=None)):
+                    with self.assertRaises(cj.JobRejected, msg=str(cmd)) as ctx:
+                        cj.plan_job(cmd, HERE, s, POSES, CALIB, "line1")
+                    if s is S:
+                        self.assertIn("명령 형식", str(ctx.exception))
+
 
 class SettingsTest(unittest.TestCase):
     def test_defaults_and_arm_override(self):
