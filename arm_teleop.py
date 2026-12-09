@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 # 터미널에서 키로 Mirobot을 움직이고, 집는 자리·놓는 자리를 이름 붙여 저장한다.
 # tmux에서는 arm.sh로 띄운다. 라인(giro_line.sh)과 같은 포트를 쓰니 동시에 돌리지 않는다.
+# 셀 런치(cell.sh)가 포트를 쥐고 있으면 --ros로 띄운다. 포트를 열지 않고 /armN/state·cmd 토픽으로 움직인다.
 #
 #   python3 arm_teleop.py
 #   python3 arm_teleop.py --arm arm2
 #   python3 arm_teleop.py --arm arm2 --only      # 이 팔과 그 컨트롤러만 연다. arm.sh가 팔마다 한 칸씩 띄울 때 쓴다
+#   python3 arm_teleop.py --arm arm2 --ros       # 포트 대신 cell.sh로 띄운 컨트롤러 노드를 거친다(ROS 2 환경을 불러온 셸에서)
 #
 # 키
 #   1 2        조종할 팔 고르기 (config/arms.json에 적힌 순서)
@@ -14,7 +16,7 @@
 #   j          관절 모드 켜고 끄기. 관절 모드에서는 1~6으로 관절을 고르고 w s로 그 관절을 +/- 돌린다
 #              관절로 움직일 때는 Z 하한(z_min_mm)을 미리 따지지 못한다. 작은 칸으로 보면서 움직인다
 #   p          흡착 켜고 끄기         b     불어서 놓기 (0.5초 불고 끈다)
-#   , .        벨트 -/+ 10 mm. - 가 카메라 쪽이다
+#   , .        벨트 -/+ 10 mm. - 가 카메라 쪽이다. 고른 팔 컨트롤러의 D축으로 간다
 #   스페이스   지금 자리를 이름 붙여 저장       g  저장한 자리로 가기     l  저장한 자리 목록
 #   t          지금 Z를 안전 높이로 정하기. 저장한 자리로 갈 때 이 높이로 올라 지나간다
 #   h → y      원점 복귀. 팔 전체가 움직여 y로 한 번 더 확인받는다
@@ -29,6 +31,7 @@
 # 컨트롤러가 명령에 SDing으로 답하면 명령을 쌓아 둔 것이라, 그 뒤로는 아무 명령도 보내지 않는다.
 
 import argparse
+import copy
 import json
 import re
 import shutil
@@ -50,6 +53,8 @@ POLL_SEC = 0.2
 # 이동을 보낸 직후에는 상태가 아직 Idle로 올 수 있다. 이 시간 동안은 Idle이어도 움직이는 중으로 본다.
 GRACE_SEC = 0.4
 BLOW_SEC = 0.5
+# --ros에서 컨트롤러 노드의 상태가 이 시간(초) 안에 안 오면 노드가 없는 것으로 본다.
+NODE_WAIT_SEC = 2.0
 # 이동·흡착을 보내고 이만큼 지나도 상태가 그대로면 받지 않은 것으로 알린다.
 CHECK_SEC = 1.5
 # 컨트롤러가 명령에 이 말로 답하면 바로 실행하지 않고 쌓아 둔 것이다. 2026-11-26 실물에서 흡착 켜기가
@@ -111,14 +116,14 @@ class Teleop:
         self.asking = None    # y로 확인을 기다리는 일: "home" 원점 복귀, "resume" 일시 정지 풀기
         self.check = None     # 보낸 명령이 상태에 반영됐는지 볼 것
         self.halted = False   # 컨트롤러가 명령을 쌓아 두는 답을 했다. 다시 띄울 때까지 보내지 않는다
-        self.only = only      # 팔 하나만 연 칸이다. 다른 팔·벨트는 그 팔의 칸에서 다룬다
+        self.only = only      # 팔 하나만 연 칸이다. 다른 팔은 그 팔의 칸에서 다룬다
         self.joint_mode = False   # j로 켠다. 켜져 있으면 1~6은 관절 고르기, w s는 그 관절 돌리기
         self.joint = 1
 
     def poll(self):
         # 옆 칸이 t로 정한 안전 높이 같은 값을 반영하려고 설정을 다시 읽는다. 작은 파일이라 부담이 없다.
         fresh = mb.load_config()
-        for key in ("safe_z_mm", "z_min_mm", "feed_mm_min", "joint_feed_deg_min", "belt_arm"):
+        for key in ("safe_z_mm", "z_min_mm", "feed_mm_min", "joint_feed_deg_min", "arms"):
             self.cfg[key] = fresh.get(key, self.cfg.get(key))
         self.status = self.arm.status()
         for line in self.arm.ctrl.pop_messages():
@@ -194,7 +199,7 @@ class Teleop:
             return
         sx, sy, sz, sc = JOG[key]
         dz = sz * self.step
-        z_min = self.cfg.get("z_min_mm")
+        z_min = mb.arm_setting(self.cfg, self.arm.name, "z_min_mm")
         if z_min is not None and dz < 0 and self.status["pose"]["z"] + dz < z_min:
             self.term.say("Z가 하한 %.1f mm 아래로 간다. config/arms.json의 z_min_mm" % z_min)
             return
@@ -279,23 +284,16 @@ class Teleop:
         self.term.say("불어서 놓는다")
 
     def belt(self, mm):
+        """벨트(D축)는 늘 지금 고른 팔의 컨트롤러로 보낸다."""
         if self.stopped():
             return
-        belt_arm = self.arms.get(self.cfg.get("belt_arm"))
-        if belt_arm is None and self.only:
-            self.term.say("벨트는 %s 칸에서 움직인다. 이 칸은 %s만 연다" % (self.cfg.get("belt_arm"), self.arm.name))
-            return
-        if belt_arm is None:
-            self.term.say("config/arms.json의 belt_arm이 팔 이름과 맞지 않는다")
-            return
-        why = self.ready(belt_arm)
+        why = self.ready()
         if why is not None:
             if why:
                 self.term.say("벨트: %s" % why)
             return
-        belt_arm.belt(mm)
-        # 벨트 팔이 지금 고른 팔이면 D가 바뀌는지 본다.
-        self.sent("벨트 %+g mm" % mm, "d" if belt_arm is self.arm else None)
+        self.arm.belt(mm)
+        self.sent("벨트 %+g mm" % mm, "d")
 
     def save_here(self):
         if self.status is None:
@@ -330,7 +328,7 @@ class Teleop:
     def goto(self):
         if self.stopped():
             return
-        safe_z = self.cfg.get("safe_z_mm")
+        safe_z = mb.arm_setting(self.cfg, self.arm.name, "safe_z_mm")
         if safe_z is None:
             self.term.say("안전 높이가 없다. 부품과 벨트 위로 지나갈 높이에 팔을 두고 t를 누른다")
             return
@@ -349,11 +347,10 @@ class Teleop:
             return
         target = mine[name.strip()]["pose"]
         here = self.status["pose"]
-        feed = self.cfg["feed_mm_min"]
         # 올라가서 → 목표 위로 옮기고 → 내려간다. 목표가 안전 높이보다 높으면 그 높이로 지나간다.
-        self.arm.move_to(dict(here, z=max(here["z"], safe_z)), feed)
-        self.arm.move_to(dict(target, z=max(target["z"], safe_z)), feed)
-        self.arm.move_to(target, feed)
+        if not self.arm.goto(target, safe_z, self.cfg["feed_mm_min"]):
+            self.term.say("팔 자리를 읽지 못해 가지 않는다")
+            return
         # 이미 그 자리에 있으면 자리가 안 바뀌는 게 맞으니 반영 여부를 보지 않는다.
         far = max(abs(target[k] - here[k]) for k in target) >= 0.05
         self.sent("%s로 가기" % name.strip(), "pose" if far else None)
@@ -362,11 +359,12 @@ class Teleop:
         if self.status is None:
             self.term.say("팔이 답하지 않는다")
             return
-        self.cfg["safe_z_mm"] = round(self.status["pose"]["z"], 1)
-        fresh = mb.load_config()
-        fresh["safe_z_mm"] = self.cfg["safe_z_mm"]
+        z = round(self.status["pose"]["z"], 1)
+        fresh = copy.deepcopy(mb.load_config())
+        fresh.setdefault("arms", {}).setdefault(self.arm.name, {})["safe_z_mm"] = z
         mb.save_config(fresh)
-        self.term.say("안전 높이 Z %.1f mm로 정했다 (config/arms.json)" % self.cfg["safe_z_mm"])
+        self.cfg.setdefault("arms", {}).setdefault(self.arm.name, {})["safe_z_mm"] = z
+        self.term.say("%s의 안전 높이 Z %.1f mm로 정했다 (config/arms.json)" % (self.arm.name, z))
 
     def on_key(self, key):
         """키 하나를 처리한다. 끝내야 하면 False."""
@@ -452,7 +450,7 @@ class Teleop:
     def status_line(self):
         if shutil.get_terminal_size().columns < 70:
             return self.short_status()
-        safe = self.cfg.get("safe_z_mm")
+        safe = mb.arm_setting(self.cfg, self.arm.name, "safe_z_mm")
         head = "%s | " % self.arm.name
         tail = " | 칸 %g%s | 안전 Z %s" % (self.step, "°" if self.joint_mode else "", "-" if safe is None else "%g" % safe)
         if self.halted:
@@ -519,8 +517,10 @@ def print_keys():
     for i, (name, a) in enumerate(cfg["arms"].items(), 1):
         ref = a.get("controller") or cfg["port"]
         print("팔 %d  %-5s %s → %s" % (i, name, ref, port_text(ref)))
-    print("안전 높이 %s   하한 Z %s   속도 %s mm/min" % (
-        show(cfg.get("safe_z_mm")), show(cfg.get("z_min_mm")), cfg.get("feed_mm_min")))
+    for name in cfg["arms"]:
+        print("%-5s 안전 높이 %s   하한 Z %s" % (name, show(mb.arm_setting(cfg, name, "safe_z_mm")),
+                                              show(mb.arm_setting(cfg, name, "z_min_mm"))))
+    print("속도 %s mm/min" % cfg.get("feed_mm_min"))
     print()
     poses = load_poses()
     if not poses:
@@ -533,11 +533,22 @@ def print_keys():
     return 0
 
 
+def wait_for_node(arm, timeout=NODE_WAIT_SEC):
+    """--ros에서 컨트롤러 노드의 상태가 오는지 본다. timeout 안에 안 오면 False."""
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if arm.status() is not None:
+            return True
+        time.sleep(0.05)
+    return arm.status() is not None
+
+
 def main():
     ap = argparse.ArgumentParser(description="키보드로 Mirobot 조종·자리 저장")
     ap.add_argument("--arm", help="처음 조종할 팔 이름. 없으면 config/arms.json의 첫 팔")
     ap.add_argument("--keys", action="store_true", help="키 설명과 저장한 자리만 보이고 끝낸다")
     ap.add_argument("--only", action="store_true", help="--arm의 팔과 그 컨트롤러만 연다. 팔마다 칸을 따로 띄울 때")
+    ap.add_argument("--ros", action="store_true", help="포트 대신 cell.sh로 띄운 컨트롤러 노드를 거친다")
     args = ap.parse_args()
     if args.keys:
         return print_keys()
@@ -552,16 +563,28 @@ def main():
     if start not in cfg["arms"]:
         print("그런 팔이 없다: %s (%s)" % (start, ", ".join(cfg["arms"])))
         return 1
-    try:
-        ctrls, arms = mb.open_arms(cfg, only=start if args.only else None)
-    except serial.SerialException as exc:
-        hint = " (라인이나 다른 프로그램이 포트를 쓰고 있으면 끈다)" if any(w in str(exc).lower() for w in ("busy", "lock")) else ""
-        print("포트를 열지 못했다: %s%s" % (exc, hint))
-        return 1
+    link = None
+    if args.ros:
+        from arm_ros import open_ros_arms
+        link, arms = open_ros_arms(cfg, only=start if args.only else None)
+        ctrls = {}
+        if not wait_for_node(arms[start]):
+            print("컨트롤러 노드가 없다. cell.sh로 띄웠는지 본다")
+            link.close()
+            return 1
+    else:
+        try:
+            ctrls, arms = mb.open_arms(cfg, only=start if args.only else None)
+        except serial.SerialException as exc:
+            hint = " (라인이나 다른 프로그램이 포트를 쓰고 있으면 끈다)" if any(w in str(exc).lower() for w in ("busy", "lock")) else ""
+            print("포트를 열지 못했다: %s%s" % (exc, hint))
+            return 1
     with Terminal() as term:
         tele = Teleop(cfg, arms, start, term, only=args.only)
         for port, ctrl in ctrls.items():
             term.say("컨트롤러 %s: %s" % (port, ", ".join(n for n, a in arms.items() if a.ctrl is ctrl)))
+        if args.ros:
+            term.say("컨트롤러 노드를 거친다 (cell.sh)")
         if args.only:
             term.say("%s 전용 칸. 키 설명은 설명 칸에 있다" % start)
         else:
@@ -591,6 +614,8 @@ def main():
                 term.say("흡착이 켜진 채로 끝낸다. 부품을 들고 있으면 조심한다")
             for ctrl in ctrls.values():
                 ctrl.ser.close()
+            if link is not None:
+                link.close()
     return 0
 
 

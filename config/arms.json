@@ -5,15 +5,20 @@
     "arm1": {
       "controller": "ctrl1",
       "address": null,
-      "label": "1번 팔 (ctrl1). 포트는 config/devices.json"
+      "label": "1번 팔 (ctrl1). 포트는 config/devices.json",
+      "safe_z_mm": null,
+      "z_min_mm": null,
+      "pick_z_mm": null
     },
     "arm2": {
       "controller": "ctrl2",
       "address": null,
-      "label": "2번 팔 (ctrl2). 포트는 config/devices.json"
+      "label": "2번 팔 (ctrl2). 포트는 config/devices.json",
+      "safe_z_mm": null,
+      "z_min_mm": null,
+      "pick_z_mm": null
     }
   },
-  "belt_arm": "arm1",
   "feed_mm_min": 2000,
   "z_min_mm": null,
   "safe_z_mm": null

@@ -47,7 +47,6 @@ DEFAULT_CONFIG = {
     "port": "auto",
     "baud": EXBOX_BAUD,
     "arms": {"arm1": {"controller": "ctrl1", "address": None, "label": "벨트1 D축이 붙은 컨트롤러의 팔"}},
-    "belt_arm": "arm1",
     "feed_mm_min": 2000,
     # 관절 하나씩 움직일 때의 속도(°/min). 처음 쓰는 명령이라 느리게 둔다.
     "joint_feed_deg_min": 600,

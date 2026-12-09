@@ -7,6 +7,7 @@
 #   python3 calib_arm.py --arm arm1 --new           # 모은 점을 버리고 처음부터
 #   python3 calib_arm.py --arm arm2 --detect obj    # 블럭 대신 벨트보다 밝은 물건(흰 머플러 모형 등)
 #   python3 calib_arm.py --arm arm2 --detect obj --part cyl   # 부품마다 파일을 나눈다(calib-arm2-cam1-cyl.json)
+#   python3 calib_arm.py --arm arm2 --ros           # 포트·카메라를 열지 않고 cell.sh로 띄운 노드를 거친다(ROS 2 환경을 불러온 셸에서)
 #
 # 라인(giro_line.sh)과 조종 도구(arm.sh)는 끄고 띄운다. 카메라 포트와 컨트롤러 포트를 같이 쓰기 때문이다.
 # OpenMV IDE도 연결을 끊는다. 카메라에는 camera-ros.py(--detect obj면 camera-obj.py)를 올려
@@ -29,6 +30,9 @@
 #   k        보정 결과와 점마다 오차                  o → y  카메라가 본 블럭 위로 팔이 가 본다(확인)
 # 팔 조종 키는 arm_teleop.py와 같다(w s a d r f z c + - p b h u q …).
 # j로 관절 모드를 켜면 1~6으로 관절을 고르고 w s로 그 관절만 돌린다. 직교 이동이 한계에 걸릴 때 쓴다.
+#
+# --ros는 컨트롤러 노드에서 팔 상태를, 라인의 /blocks 토픽에서 블럭 자리를 받는다. 카메라 스크립트는 런치의
+# detect:=(block|obj)가 고르니 --detect는 무시한다. 벨트 키(, .)는 그 팔 컨트롤러의 D축으로 간다.
 #
 # 점과 결과는 m을 누를 때마다 config/calib-<팔>-<카메라>.json에 저장한다. 다시 띄우면 이어서 모은다.
 # o는 안전 높이로 올라 → 블럭 위로 옮기고 → 보정 때 팔 끝을 둔 높이로 내려간다. 보정한 범위 밖이면 가지 않는다.
@@ -220,7 +224,7 @@ class Calib(at.Teleop):
         if f is None:
             self.term.say("보정 결과가 없다. 점을 %d개 이상 모은다" % ac.MIN_FIT_POINTS)
             return
-        if self.cfg.get("safe_z_mm") is None:
+        if mb.arm_setting(self.cfg, self.arm.name, "safe_z_mm") is None:
             self.term.say("안전 높이가 없다. 부품과 벨트 위로 지나갈 높이에 팔을 두고 t를 누른다")
             return
         why = self.ready()
@@ -237,7 +241,7 @@ class Calib(at.Teleop):
             self.term.say("블럭이 보정한 범위 밖이다(X %.1f Y %.1f). 그 근처에 점을 더 모은다" % (x, y))
             return
         z = f["hover_z"]
-        z_min = self.cfg.get("z_min_mm")
+        z_min = mb.arm_setting(self.cfg, self.arm.name, "z_min_mm")
         if z_min is not None and z < z_min:
             self.term.say("보정 높이 Z %.1f가 하한 %.1f보다 낮다" % (z, z_min))
             return
@@ -253,13 +257,11 @@ class Calib(at.Teleop):
         if why is not None:
             self.term.say(why or "팔이 움직이는 중이다")
             return
-        here = self.status["pose"]
-        safe_z = self.cfg["safe_z_mm"]
-        feed = self.cfg["feed_mm_min"]
         # 올라가서 → 블럭 위로 옮기고 → 보정 높이로 내려간다. 저장한 자리로 가기(g)와 같은 길이다.
-        self.arm.move_to(dict(here, z=max(here["z"], safe_z)), feed)
-        self.arm.move_to(dict(target, z=max(target["z"], safe_z)), feed)
-        self.arm.move_to(target, feed)
+        safe_z = mb.arm_setting(self.cfg, self.arm.name, "safe_z_mm")
+        if not self.arm.goto(target, safe_z, self.cfg["feed_mm_min"]):
+            self.term.say("팔 자리를 읽지 못해 가지 않는다")
+            return
         self.sent("블럭 위로 가기", "pose")
 
     def on_key(self, key):
@@ -316,6 +318,46 @@ def start_camera(cam, script):
     cam.streaming(False)
 
 
+def run_ros(args, cfg, path, points):
+    """--ros: 포트·카메라를 열지 않고 컨트롤러 노드와 라인의 /blocks 토픽으로 보정한다."""
+    import devices
+    from arm_ros import RosBlocks, open_ros_arms
+    link, arms = open_ros_arms(cfg, only=args.arm)
+    try:
+        if not at.wait_for_node(arms[args.arm]):
+            print("컨트롤러 노드가 없다. cell.sh로 띄웠는지 본다")
+            return 1
+        _, line = devices.line_for_controller(cfg["arms"][args.arm].get("controller"))
+        blocks = RosBlocks(link, (line or {}).get("namespace", ""))
+        with Terminal() as term:
+            tele = Calib(cfg, arms, args.arm, term, blocks, path, args.camera, points, args.part)
+            term.say("보정 %s ↔ %s, 점 %d개로 시작 (%s). 컨트롤러 노드를 거친다 (cell.sh)" % (
+                args.arm, args.camera, len(points), path.name))
+            term.say(CALIB_HELP)
+            term.say(at.HELP)
+            next_poll = 0.0
+            try:
+                while True:
+                    now = time.time()
+                    if now >= next_poll:
+                        tele.poll()
+                        next_poll = now + at.POLL_SEC
+                    if tele.blow_off_at is not None and now >= tele.blow_off_at:
+                        tele.arm.pump("off")
+                        tele.blow_off_at = None
+                    blocks.poll()
+                    term.show(tele.status_line())
+                    key = term.key(0.02)
+                    if key and not tele.on_key(key):
+                        break
+            except KeyboardInterrupt:
+                pass
+    finally:
+        link.close()
+    print("점 %d개, %s" % (len(points), path))
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser(description="카메라 픽셀 → 팔 좌표 평면 보정")
     ap.add_argument("--arm", required=True, help="config/arms.json의 팔 이름")
@@ -323,10 +365,13 @@ def main():
     ap.add_argument("--port", default="", help="카메라 포트 경로. 주면 --camera의 포트 대신 쓴다")
     ap.add_argument("--new", action="store_true", help="모은 점을 버리고 처음부터 모은다")
     ap.add_argument("--part", default="", help="부품 이름(cyl, poly …). 집는 높이가 다른 부품마다 보정 파일을 나눈다")
+    ap.add_argument("--ros", action="store_true", help="포트·카메라 대신 cell.sh로 띄운 컨트롤러 노드와 /blocks를 쓴다")
     ap.add_argument("--detect", choices=sorted(BOARD_SCRIPTS), default="block",
                     help="block: 다섯 색 블럭(camera-ros.py), obj: 벨트보다 밝은 물건(camera-obj.py)")
     args = ap.parse_args()
     board_script = BOARD_SCRIPTS[args.detect]
+    if args.ros and args.detect != "block":
+        print("--ros에서는 --detect를 무시한다. 카메라 스크립트는 런치의 detect:=로 고른다")
     if not sys.stdin.isatty():
         print("키 입력을 받을 터미널이 없다. 터미널에서 직접 실행한다")
         return 1
@@ -340,6 +385,9 @@ def main():
     path = ac.calib_path(args.arm, args.camera, args.part)
     old = None if args.new else ac.load(path)
     points = list(old["points"]) if old else []
+
+    if args.ros:
+        return run_ros(args, cfg, path, points)
 
     from camera_link import find_camera_port, open_camera
 
