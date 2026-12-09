@@ -1,0 +1,258 @@
+import unittest
+
+import conveyor
+from cell_core import CellController
+from tests.fake_mirobot import FakeClock, FakeSerial
+from tests.test_cell_jobs import CALIB, POSES, S
+
+TICK = 0.05
+
+
+def run(ctrl, clock, sec):
+    """가짜 시계를 0.05초씩 밀며 tick()을 부른다. 실제로 기다리지 않는다."""
+    for _ in range(int(round(sec / TICK))):
+        clock.advance(TICK)
+        ctrl.tick()
+
+
+PICK = {"x": 230.0, "y": 10.0, "z": 55.0}
+
+
+class CellCoreTest(unittest.TestCase):
+    def setUp(self):
+        self.clock = FakeClock()
+        self.ser = FakeSerial(self.clock)
+        self.cfg = {"arms": {"arm1": dict(S)}}
+        self.ctrl = CellController(self.ser, "line1", "arm1", lambda: self.cfg, lambda: POSES,
+                                   lambda *a: CALIB, clock=self.clock)
+
+    def test_start_sends_only_status(self):
+        ctrl, ser, clock = self.ctrl, self.ser, self.clock
+        ser.pump = 1000
+        run(ctrl, clock, 1.0)
+        self.assertEqual(set(ser.log), {"?"})
+
+    def test_pick_place_runs_steps_in_order(self):
+        ctrl, ser, clock = self.ctrl, self.ser, self.clock
+        run(ctrl, clock, 0.2)
+        self.assertIsNone(ctrl.submit({"id": "a", "op": "pick_place", "pick": dict(PICK),
+                                       "place": {"name": "rework"}}))
+        run(ctrl, clock, 15.0)
+        sent = [c for c in ser.log if c != "?"]
+        self.assertEqual(sum(c.startswith("M20 G90") for c in sent), 9)
+        i = next(i for i, c in enumerate(sent) if "Z55.00" in c)
+        self.assertEqual(sent[i + 1], "M3 S1000")                # pick 높이에 닿은 바로 다음이 흡착
+        self.assertEqual(ctrl.pop_done(), [{"id": "a", "op": "pick_place", "ok": True, "reason": ""}])
+        self.assertEqual(ser.pump, 0)
+
+    def test_pump_waits_for_arrival_while_belt_runs(self):
+        ctrl, ser, clock = self.ctrl, self.ser, self.clock
+        run(ctrl, clock, 0.2); ctrl.speed(40); run(ctrl, clock, 0.5)       # 벨트가 도는 중
+        self.assertIsNone(ctrl.submit({"id": "p", "op": "pick_place", "pick": dict(PICK),
+                                       "place": {"name": "rework"}}))      # 벨트가 돌아도 받는다
+        run(ctrl, clock, 20.0)
+        pose_at_pump = next(p for c, p in ser.history if c == "M3 S1000")
+        self.assertAlmostEqual(pose_at_pump["z"], 55.0, places=1)         # pick 높이에 도착한 뒤에만 흡착
+        self.assertTrue(ctrl.pop_done()[0]["ok"])
+        self.assertTrue(any(c.startswith("M21 G91 G01 D") for c, _ in ser.history[-20:]))  # 벨트는 계속 돈다
+
+    def test_second_job_rejected_while_busy(self):
+        ctrl, ser, clock = self.ctrl, self.ser, self.clock
+        run(ctrl, clock, 0.2)
+        self.assertIsNone(ctrl.submit({"id": "1", "op": "jog", "dx": 5.0}))
+        self.assertIn("작업 중", ctrl.submit({"id": "2", "op": "jog", "dx": 5.0}))
+        run(ctrl, clock, 2.0)
+        self.assertEqual(sum(c.startswith("M20 G91") for c in ser.log), 1)
+
+    def test_belt_commands_apply_during_job(self):
+        ctrl, ser, clock = self.ctrl, self.ser, self.clock
+        run(ctrl, clock, 0.2)
+        ctrl.submit({"id": "1", "op": "move", "name": "rework"}); run(ctrl, clock, 0.1)
+        self.assertEqual(ctrl.move(-30.0), "ok")                 # 작업 중에도 바로
+        run(ctrl, clock, 0.2)
+        self.assertIn("M21 G91 G01 D-30.00 F900", ser.log)
+        self.assertEqual(ctrl.stop(), "ok")
+
+    def test_rejected_move_fails_job_with_controller_line(self):
+        ctrl, ser, clock = self.ctrl, self.ser, self.clock
+        run(ctrl, clock, 0.2); ser.reject_next = "Error,A102,Soft limit:X"
+        ctrl.submit({"id": "r", "op": "jog", "dx": 300.0}); run(ctrl, clock, 1.0)
+        done = ctrl.pop_done()[0]
+        self.assertFalse(done["ok"]); self.assertIn("Soft limit", done["reason"])
+
+    def test_sding_halts(self):
+        ctrl, ser, clock = self.ctrl, self.ser, self.clock
+        run(ctrl, clock, 0.2); ser.sding = True
+        ctrl.submit({"id": "1", "op": "jog", "dx": 5.0}); run(ctrl, clock, 1.0)
+        n = len(ser.log); ctrl.speed(40); run(ctrl, clock, 1.0)
+        self.assertEqual(set(ser.log[n:]), {"?"})
+        self.assertTrue(ctrl.arm_state()["halted"])
+        self.assertFalse(ctrl.pop_done()[0]["ok"])
+
+    def test_hold_blocks_home_and_resume_releases(self):
+        ctrl, ser, clock = self.ctrl, self.ser, self.clock
+        ser.state = "Hold"; run(ctrl, clock, 0.2)
+        self.assertIn("Hold", ctrl.submit({"id": "1", "op": "home"}))
+        self.assertIsNone(ctrl.submit({"id": "2", "op": "resume"})); run(ctrl, clock, 1.0)
+        self.assertIn("~", ser.log); self.assertEqual(ctrl.arm_state()["state"], "Idle")
+
+    def test_stop_drops_remaining_steps(self):
+        ctrl, ser, clock = self.ctrl, self.ser, self.clock
+        run(ctrl, clock, 0.2)
+        ctrl.submit({"id": "1", "op": "move", "name": "rework"}); run(ctrl, clock, 0.1)
+        ctrl.submit({"id": "s", "op": "stop"}); run(ctrl, clock, 3.0)
+        self.assertEqual(sum(c.startswith("M20 G90") for c in ser.log), 1)
+        done = {d["id"]: d for d in ctrl.pop_done()}
+        self.assertEqual((done["1"]["ok"], done["1"]["reason"]), (False, "멈춤")); self.assertTrue(done["s"]["ok"])
+
+    def test_no_status_rejects_job(self):
+        ctrl, ser, clock = self.ctrl, self.ser, self.clock
+        ser.silent = True; run(ctrl, clock, 1.5)
+        self.assertEqual(ctrl.arm_state()["state"], "NoReply")
+        self.assertIn("답하지 않는다", ctrl.submit({"id": "1", "op": "jog", "dx": 5.0}))
+        self.assertEqual(ctrl.speed(40), "")
+
+    def test_serial_error_marks_disconnected(self):
+        ctrl, ser, clock = self.ctrl, self.ser, self.clock
+        run(ctrl, clock, 0.2); ser.fail = True; run(ctrl, clock, 0.2)
+        self.assertEqual(ctrl.arm_state()["state"], "Disconnected"); self.assertFalse(ctrl.moving)
+        self.assertIn("포트", ctrl.submit({"id": "1", "op": "jog", "dx": 5.0}))
+
+    def test_close_mid_job_sends_nothing_more(self):
+        ctrl, ser, clock = self.ctrl, self.ser, self.clock
+        run(ctrl, clock, 0.2)
+        ctrl.submit({"id": "a", "op": "pick_place", "pick": dict(PICK), "place": {"name": "rework"}})
+        run(ctrl, clock, 0.3); ctrl.close(); n = len(ser.log)
+        run(ctrl, clock, 2.0)                                    # 닫힌 뒤 tick()은 아무것도 하지 않는다
+        self.assertEqual(len(ser.log), n); self.assertNotIn("M3 S0", ser.log)
+
+    def test_own_belt_hold_defers_and_reports_stopped(self):
+        ctrl, ser, clock = self.ctrl, self.ser, self.clock
+        run(ctrl, clock, 0.2); ctrl.speed(40); run(ctrl, clock, 0.5)
+        ctrl.hold("arm2")
+        self.assertEqual(ctrl.speed(60), "deferred")
+        self.assertFalse(ctrl.hold_state()["stopped"])           # 아직 0.3초 안 지남
+        for _ in range(20):
+            ctrl.hold("arm2"); run(ctrl, clock, 0.1)
+        self.assertEqual(ctrl.hold_state(), {"line": "line1", "held_by": ["arm2"], "stopped": True})
+        n = sum(c.startswith("M21") for c in ser.log)
+        ctrl.release("arm2"); run(ctrl, clock, 0.5)
+        self.assertGreater(sum(c.startswith("M21") for c in ser.log), n)   # 들고 있던 속도 60이 적용됐다
+
+    def test_hold_lease_expires_and_resumes_previous_speed(self):
+        ctrl, ser, clock = self.ctrl, self.ser, self.clock
+        run(ctrl, clock, 0.2); ctrl.speed(40); run(ctrl, clock, 0.5)
+        ctrl.hold("arm2"); run(ctrl, clock, 1.6)
+        self.assertEqual(ctrl.hold_state()["held_by"], [])
+        n = sum(c.startswith("M21") for c in ser.log); run(ctrl, clock, 0.5)
+        self.assertGreater(sum(c.startswith("M21") for c in ser.log), n)   # 잡히기 전 속도 40으로 다시 돈다
+
+    def test_hold_step_waits_then_times_out(self):
+        ctrl, ser, clock = self.ctrl, self.ser, self.clock
+        calls = []
+        ctrl.request_hold = lambda line, holder, on: calls.append((line, holder, on))
+        ctrl.foreign_held = lambda line, holder: False
+        poses = dict(POSES, poly_drop={"pose": POSES["rework"]["pose"], "belt": "line2"})
+        ctrl.load_poses = lambda: poses
+        run(ctrl, clock, 0.2)
+        ctrl.submit({"id": "h", "op": "move", "name": "poly_drop"}); run(ctrl, clock, 2.5)
+        self.assertFalse(any(c.startswith("M20") for c in ser.log))          # 벨트가 안 서서 움직이지 않았다
+        self.assertIn("세우지 못했다", ctrl.pop_done()[0]["reason"])
+        self.assertGreaterEqual(sum(1 for c in calls if c[2]), 4)             # 0.5초마다 다시 요청
+        self.assertEqual(calls[-1], ("line2", "arm1", False))                # 끝나면 놓는다
+
+    def test_hold_step_proceeds_when_granted(self):
+        ctrl, ser, clock = self.ctrl, self.ser, self.clock
+        ctrl.request_hold = lambda line, holder, on: None
+        ctrl.foreign_held = lambda line, holder: True
+        ctrl.load_poses = lambda: dict(POSES, poly_drop={"pose": POSES["rework"]["pose"], "belt": "line2"})
+        run(ctrl, clock, 0.2)
+        ctrl.submit({"id": "h", "op": "move", "name": "poly_drop"}); run(ctrl, clock, 3.0)
+        self.assertTrue(ctrl.pop_done()[0]["ok"])
+
+    def test_belt_chunk_matches_old_step(self):
+        cmd, target, direction = conveyor.belt_chunk(40, "Idle", 0.0, None, 0)
+        self.assertEqual(cmd, b"M21 G91 G01 D4.00 F960\r\n"); self.assertEqual((target, direction), (4.0, 1))
+
+    # ----- 브리프 밖에서 더한 시험(지시 R2, submit은 예외를 내지 않는다, 단계 규칙) -----
+
+    def test_pick_part_chooses_calibration(self):
+        ctrl, clock = self.ctrl, self.clock
+        parts = []
+        ctrl.load_calib = lambda part: parts.append(part) or CALIB
+        run(ctrl, clock, 0.2)
+        self.assertIsNone(ctrl.submit({"id": "c", "op": "pick_place", "pick": dict(PICK, part="cyl"),
+                                       "place": {"name": "rework"}}))
+        run(ctrl, clock, 15.0)
+        self.assertEqual(parts, ["cyl"])
+        self.assertIsNone(ctrl.submit({"id": "d", "op": "pick_place", "pick": dict(PICK),
+                                       "place": {"name": "rework"}}))
+        self.assertEqual(parts, ["cyl", ""])                     # 부품 이름이 없으면 기본 보정
+
+    def test_submit_never_raises(self):
+        ctrl, clock = self.ctrl, self.clock
+        run(ctrl, clock, 0.2)
+        for cmd in ({"id": "o", "op": "jog", "dx": 10 ** 400}, "not a dict", {"id": "k", "op": "move"}):
+            self.assertIsInstance(ctrl.submit(cmd), str)
+        done = ctrl.pop_done()
+        self.assertEqual([d["ok"] for d in done], [False, False, False])
+        self.assertEqual(done[0]["id"], "o")
+
+    def test_controller_without_arm_rejects_arm_jobs(self):
+        ctrl = CellController(self.ser, "line2", None, lambda: self.cfg, lambda: POSES,
+                              lambda *a: CALIB, clock=self.clock)
+        run(ctrl, self.clock, 0.2)
+        self.assertIn("팔이 없다", ctrl.submit({"id": "1", "op": "jog", "dx": 5.0}))
+        self.assertEqual(ctrl.speed(40), "ok")
+        self.assertIsNone(ctrl.arm_state()["arm"])
+
+    def test_jog_joint_finishes_on_joint_arrival(self):
+        ctrl, ser, clock = self.ctrl, self.ser, self.clock
+        run(ctrl, clock, 0.2)
+        self.assertIsNone(ctrl.submit({"id": "j", "op": "jog_joint", "joint": 2, "deg": -5.0}))
+        run(ctrl, clock, 1.0)
+        self.assertIn("M21 G91 G01 Y-5.00 F600", ser.log)
+        self.assertEqual(ctrl.pop_done(), [{"id": "j", "op": "jog_joint", "ok": True, "reason": ""}])
+
+    def test_move_without_arrival_times_out(self):
+        ctrl, ser, clock = self.ctrl, self.ser, self.clock
+        run(ctrl, clock, 0.2)
+        ctrl.submit({"id": "t", "op": "jog", "dx": 5.0}); run(ctrl, clock, 0.05)
+        ser.silent = True                                        # 보낸 뒤로 상태 줄이 끊긴다
+        run(ctrl, clock, 4.0)
+        self.assertEqual(ctrl.pop_done(), [])                    # 예상 시간 + 5초 전에는 기다린다
+        run(ctrl, clock, 2.0)
+        self.assertIn("시간 안에", ctrl.pop_done()[0]["reason"])
+
+    def test_blocked_state_mid_job_sends_no_step(self):
+        ctrl, ser, clock = self.ctrl, self.ser, self.clock
+        run(ctrl, clock, 0.2)
+        ctrl.submit({"id": "b", "op": "jog", "dx": 5.0}); ser.state = "Hold"
+        run(ctrl, clock, 0.5)
+        self.assertFalse(any(c.startswith("M20") for c in ser.log))
+        self.assertIn("Hold", ctrl.pop_done()[0]["reason"])
+
+    def test_belt_home_not_sent_if_hold_arrives(self):
+        ctrl, ser, clock = self.ctrl, self.ser, self.clock
+        run(ctrl, clock, 0.2)
+        self.assertEqual(ctrl.home(), "ok"); ser.state = "Hold"; run(ctrl, clock, 0.2)
+        self.assertNotIn("$H", ser.log)                          # 받은 뒤 Hold가 되면 보내지 않는다
+        ser.state = "Idle"; run(ctrl, clock, 0.1)
+        self.assertEqual(ctrl.home(), "ok"); run(ctrl, clock, 0.1)
+        self.assertIn("$H", ser.log); self.assertTrue(ctrl.moving)
+        self.assertEqual(ctrl.speed(40), "home")
+
+    def test_arm_state_shape(self):
+        ctrl, ser, clock = self.ctrl, self.ser, self.clock
+        run(ctrl, clock, 0.2); ser.reject_next = "Error,A102,Soft limit:X"
+        ctrl.submit({"id": "r", "op": "jog", "dx": 300.0}); run(ctrl, clock, 0.1)
+        st = ctrl.arm_state()
+        self.assertEqual(set(st), {"arm", "state", "pose", "joints", "d", "pump", "job", "halted", "log"})
+        self.assertEqual(st["state"], "Run")
+        self.assertEqual(st["job"], {"id": "r", "op": "jog", "step": 1, "steps": 1})
+        self.assertEqual(st["log"], [[1, "Error,A102,Soft limit:X"]])
+        self.assertAlmostEqual(st["pose"]["x"], 198.67, places=2)
+
+
+if __name__ == "__main__":
+    unittest.main()

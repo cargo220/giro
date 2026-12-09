@@ -169,26 +169,33 @@ class ExboxConveyor:
             time.sleep(EXBOX_POLL)
 
     def _step(self):
-        value = self.value
-        if value == 0 or self.state in ("Alarm", "Hold", "Home") or self.position is None:
-            # 이미 보낸 이동은 0.5초 안에 끝난다. 다음 출발은 그 자리에서 다시 잰다.
-            self._target = None
-            return
-        direction = 1 if value > 0 else -1
-        if direction != self._direction:
-            # 반대 방향 이동이 남아 있으면 끝날 때까지 기다린다.
-            if self.state != "Idle":
-                return
-            self._direction = direction
-            self._target = None
-        if self._target is None:
-            self._target = self.position
-        feed = abs(value) * EXBOX_MAX_FEED / SPEED_LIMIT
-        step = feed / 60.0 * EXBOX_CHUNK
-        if direction * (self._target - self.position) >= 2 * step:
-            return
-        self.serial.write(b"M21 G91 G01 D%.2f F%d\r\n" % (direction * step, feed))
-        self._target += direction * step
+        cmd, self._target, self._direction = belt_chunk(
+            self.value, self.state, self.position, self._target, self._direction)
+        if cmd is not None:
+            self.serial.write(cmd)
+
+
+def belt_chunk(value, state, position, target, direction):
+    """벨트를 계속 돌릴 때 다음 한 칸을 정한다. 시리얼은 만지지 않는다.
+    target은 보낸 칸이 다 끝났을 때의 D축 위치, direction은 마지막으로 보낸 방향이다.
+    (보낼 명령 bytes 또는 None, 새 target, 새 direction)을 돌려준다."""
+    if value == 0 or state in ("Alarm", "Hold", "Home") or position is None:
+        # 이미 보낸 이동은 0.5초 안에 끝난다. 다음 출발은 그 자리에서 다시 잰다.
+        return None, None, direction
+    want = 1 if value > 0 else -1
+    if want != direction:
+        # 반대 방향 이동이 남아 있으면 끝날 때까지 기다린다.
+        if state != "Idle":
+            return None, target, direction
+        direction, target = want, None
+    if target is None:
+        target = position
+    feed = abs(value) * EXBOX_MAX_FEED / SPEED_LIMIT
+    step = feed / 60.0 * EXBOX_CHUNK
+    if direction * (target - position) >= 2 * step:
+        return None, target, direction
+    return (b"M21 G91 G01 D%.2f F%d\r\n" % (direction * step, feed),
+            target + direction * step, direction)
 
 
 def find_belt_port(value="auto"):
