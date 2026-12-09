@@ -40,6 +40,12 @@ arms:               # 팔 베이스 바닥 가운데. yaw는 팔 정면(관절�
     yaw: 90
     measured: false
 
+roller_station:     # 머플러 롤러 스테이션(sim/models/roller_station). 롤러 아랫면이 벨트 윗면에 닿게 놓는다
+  x: 0.0            # 원점에서 스테이션 가운데(두 롤러 사이)까지. 지금은 카메라 바로 아래
+  y: 0.0
+  yaw: 0            # 0이면 롤러 축이 벨트 폭 방향(y)
+  measured: false
+
 tool:               # 흡착컵(박스 표기 WM-AC1002). 6축 끝판 아랫면에서 컵 끝까지
   length: 0.0155    # 자로 잰 15~16 mm의 가운데(2026-12-03). 컨트롤러에 잡힌 도구 길이 35 mm와 다르다(sim.md)
   radius: 0.006     # 컵 끝 지름 12 mm. WLKATA 제품 안내서(2022) 7쪽

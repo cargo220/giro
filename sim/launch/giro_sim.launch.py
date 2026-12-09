@@ -10,16 +10,21 @@
 #   robot_state_publisher  sim/urdf/cell.urdf.xacro를 sim/config/cell.yaml 치수로 푼 셀 모델
 #   create               그 모델을 Gazebo에 넣는다. 모델 안의 gz_ros2_control이 컨트롤러 관리자를 띄운다
 #   spawner              joint_state_broadcaster, arm1_controller, arm2_controller (sim/config/controllers.yaml)
-#   parameter_bridge     /clock, 카메라 화면 /sim/camera/image_raw
+#   create               머플러 롤러 스테이션(sim/models/roller_station)을 cell.yaml의 roller_station 자리에 넣는다
+#   parameter_bridge     /clock, 카메라 화면 /sim/camera/image_raw, 롤러 속도 /sim/roller/cmd_vel
 # 팔은 /arm1_controller/joint_trajectory, /arm2_controller/joint_trajectory로 움직인다(sim/sim_move.py).
+# 롤러는 /sim/roller/cmd_vel(std_msgs/Float64, rad/s)로 돈다.
 # 실물 라인과 같은 ROS_DOMAIN_ID에서 돌려도 토픽이 겹치지 않게 카메라는 /sim 아래에 둔다.
 
+import math
 from pathlib import Path
 
 import xacro
+import yaml
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, OpaqueFunction, RegisterEventHandler
+from launch.actions import (AppendEnvironmentVariable, DeclareLaunchArgument, IncludeLaunchDescription,
+                            OpaqueFunction, RegisterEventHandler)
 from launch.conditions import IfCondition
 from launch.event_handlers import OnProcessExit
 from launch.launch_description_sources import PythonLaunchDescriptionSource
@@ -61,6 +66,14 @@ def setup(context):
         package="ros_gz_sim", executable="create", output="screen",
         arguments=["-topic", "robot_description", "-name", "giro_cell"],
     )
+    # 롤러 스테이션. 원점이 롤러 아랫면이라 벨트 윗면(z = 0)보다 1 mm 띄워 롤러가 벨트에 끌리지 않게 한다.
+    station = yaml.safe_load(Path(arg("cell")).read_text(encoding="utf-8"))["roller_station"]
+    roller_station = Node(
+        package="ros_gz_sim", executable="create", output="screen",
+        arguments=["-file", str(SIM / "models" / "roller_station" / "model.sdf"), "-name", "roller_station",
+                   "-x", str(station["x"]), "-y", str(station["y"]), "-z", "0.001",
+                   "-Y", str(math.radians(station["yaw"]))],
+    )
     broadcaster = Node(
         package="controller_manager", executable="spawner", output="screen",
         arguments=["joint_state_broadcaster", "--controller-manager-timeout", "60"],
@@ -74,6 +87,7 @@ def setup(context):
         arguments=[
             "/clock@rosgraph_msgs/msg/Clock[ignition.msgs.Clock",
             "/sim/camera/image@sensor_msgs/msg/Image[ignition.msgs.Image",
+            "/sim/roller/cmd_vel@std_msgs/msg/Float64]ignition.msgs.Double",
         ],
         remappings=[("/sim/camera/image", "/sim/camera/image_raw")],
         parameters=[{"use_sim_time": True}],
@@ -87,11 +101,14 @@ def setup(context):
     # 모델이 들어가야 컨트롤러 관리자가 생기고, 상태 방송이 먼저 떠야 팔 컨트롤러가 관절 상태를 받는다.
     after_create = RegisterEventHandler(OnProcessExit(target_action=create, on_exit=[broadcaster]))
     after_broadcaster = RegisterEventHandler(OnProcessExit(target_action=broadcaster, on_exit=[arms]))
-    return [gazebo, state_publisher, create, bridge, rviz, after_create, after_broadcaster]
+    return [gazebo, state_publisher, create, roller_station, bridge, rviz, after_create, after_broadcaster]
 
 
 def generate_launch_description():
     return LaunchDescription([
+        # model://roller_station 메시를 찾게 한다. Fortress는 IGN_, 새 판은 GZ_SIM_ 이름을 읽는다.
+        AppendEnvironmentVariable("IGN_GAZEBO_RESOURCE_PATH", str(SIM / "models")),
+        AppendEnvironmentVariable("GZ_SIM_RESOURCE_PATH", str(SIM / "models")),
         DeclareLaunchArgument("gui", default_value="true", description="Gazebo 화면을 띄울지"),
         DeclareLaunchArgument("rviz", default_value="false", description="RViz를 같이 띄울지"),
         DeclareLaunchArgument("cell", default_value=str(SIM / "config" / "cell.yaml"),

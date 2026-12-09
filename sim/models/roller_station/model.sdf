@@ -1,0 +1,140 @@
+<?xml version="1.0"?>
+<!-- 머플러 롤러 스테이션. 브래킷 두 개(월드에 고정), 돌아가는 롤러 두 개, 롤러 위에 얹힌 머플러 시편.
+
+     메시는 SolidWorks 조립 좌표계(m, y가 위)로 꺼낸 것이다(meshes/components.json).
+     이 모델 좌표계는 z가 위이고, 원점은 두 롤러 사이 가운데의 롤러 아랫면 높이다. 롤러 축은 y 방향이다.
+     스테이션을 벨트에 놓으면 원점이 벨트 윗면에 오고, 롤러 축이 벨트 폭 방향이 된다.
+     조립 좌표 a → 모델 좌표 = M·(a − c0), M은 (x, y, z) → (z, x, y), c0 = (55.85, 12.5, 4.75) mm.
+     그래서 메시마다 자세 rpy (π/2, 0, π/2)와 −M·(링크 원점의 조립 좌표)를 준다.
+
+     치수(조립 파일 기준): 브래킷 안쪽 간격 97.2 mm, 롤러 지름 15 mm·축 간격 31 mm,
+     머플러 지름 36 mm·길이 86 mm(끝 돌기 4 mm 빼고). 머플러는 속이 빈 관이라 부피 약 21 cm³.
+
+     롤러는 /sim/roller/cmd_vel(rad/s, 두 롤러 같은 방향)로 돈다. 실물은 벨트1이 롤러를 돌린다.
+     롤러·머플러 충돌 모양은 원기둥 대신 캡슐(끝이 반구)이다. Gazebo Fortress의 기본 충돌 검사(ODE)가
+     원기둥끼리의 충돌을 못 해서 머플러가 롤러를 뚫고 내려간다. 캡슐의 전체 길이는 원기둥과 같다. -->
+<sdf version="1.8">
+  <model name="roller_station">
+    <!-- 머플러·롤러·브래킷이 한 모델 안에 있어 서로 부딪히게 한다(기본은 같은 모델끼리 안 부딪힘) -->
+    <self_collide>true</self_collide>
+    <!-- 브래킷 두 개. 월드에 고정한다 -->
+    <link name="base">
+      <inertial>
+        <mass>0.1</mass>
+        <inertia><ixx>1e-4</ixx><iyy>1e-4</iyy><izz>1e-4</izz></inertia>
+      </inertial>
+      <visual name="bracket_wall">
+        <pose>-0.00475 -0.05585 -0.0125 1.5708 0 1.5708</pose>
+        <geometry><mesh><uri>model://roller_station/meshes/Bracket_ver2_wall-1.stl</uri></mesh></geometry>
+        <material><ambient>0.45 0.47 0.55 1</ambient><diffuse>0.55 0.57 0.65 1</diffuse></material>
+      </visual>
+      <visual name="bracket_open">
+        <pose>-0.00475 -0.05585 -0.0125 1.5708 0 1.5708</pose>
+        <geometry><mesh><uri>model://roller_station/meshes/Bracket_ver2_open-1.stl</uri></mesh></geometry>
+        <material><ambient>0.45 0.47 0.55 1</ambient><diffuse>0.55 0.57 0.65 1</diffuse></material>
+      </visual>
+      <!-- 머플러가 축 방향으로 빠지지 않게 브래킷 안쪽 면(y = ±48.6 mm)만 판으로 둔다. 바깥 모양은 보기용 메시뿐이다.
+           판 높이는 브래킷 윗면까지다(월 37.5 mm, 오픈 15 mm) -->
+      <collision name="wall_stop">
+        <pose>0 -0.0511 0.01875 0 0 0</pose>
+        <geometry><box><size>0.04 0.005 0.0375</size></box></geometry>
+      </collision>
+      <collision name="open_stop">
+        <pose>0 0.0511 0.0075 0 0 0</pose>
+        <geometry><box><size>0.04 0.005 0.015</size></box></geometry>
+      </collision>
+    </link>
+    <joint name="fixed_to_world" type="fixed">
+      <parent>world</parent>
+      <child>base</child>
+    </joint>
+
+    <link name="roller1">
+      <pose>-0.0155 0 0.0075 0 0 0</pose>
+      <inertial>
+        <mass>0.02</mass>
+        <inertia><ixx>1.4e-5</ixx><iyy>5.6e-7</iyy><izz>1.4e-5</izz></inertia>
+      </inertial>
+      <visual name="v">
+        <pose>0.01075 -0.05585 -0.02 1.5708 0 1.5708</pose>
+        <geometry><mesh><uri>model://roller_station/meshes/Roller_ver2-1.stl</uri></mesh></geometry>
+        <material><ambient>0.6 0.62 0.7 1</ambient><diffuse>0.72 0.74 0.82 1</diffuse></material>
+      </visual>
+      <collision name="c">
+        <pose>0 0 0 1.5708 0 0</pose>
+        <geometry><capsule><radius>0.0075</radius><length>0.080</length></capsule></geometry>
+        <surface><friction><ode><mu>1.0</mu><mu2>1.0</mu2></ode></friction></surface>
+      </collision>
+    </link>
+    <joint name="roller1_joint" type="revolute">
+      <parent>base</parent>
+      <child>roller1</child>
+      <axis>
+        <xyz>0 1 0</xyz>
+        <limit><lower>-1e16</lower><upper>1e16</upper><effort>5</effort><velocity>60</velocity></limit>
+      </axis>
+    </joint>
+
+    <link name="roller2">
+      <pose>0.0155 0 0.0075 0 0 0</pose>
+      <inertial>
+        <mass>0.02</mass>
+        <inertia><ixx>1.4e-5</ixx><iyy>5.6e-7</iyy><izz>1.4e-5</izz></inertia>
+      </inertial>
+      <visual name="v">
+        <pose>-0.02025 -0.05585 -0.02 1.5708 0 1.5708</pose>
+        <geometry><mesh><uri>model://roller_station/meshes/Roller_ver2-2.stl</uri></mesh></geometry>
+        <material><ambient>0.6 0.62 0.7 1</ambient><diffuse>0.72 0.74 0.82 1</diffuse></material>
+      </visual>
+      <collision name="c">
+        <pose>0 0 0 1.5708 0 0</pose>
+        <geometry><capsule><radius>0.0075</radius><length>0.080</length></capsule></geometry>
+        <surface><friction><ode><mu>1.0</mu><mu2>1.0</mu2></ode></friction></surface>
+      </collision>
+    </link>
+    <joint name="roller2_joint" type="revolute">
+      <parent>base</parent>
+      <child>roller2</child>
+      <axis>
+        <xyz>0 1 0</xyz>
+        <limit><lower>-1e16</lower><upper>1e16</upper><effort>5</effort><velocity>60</velocity></limit>
+      </axis>
+    </joint>
+
+    <!-- 머플러 시편. 관절 없이 롤러 위에 얹혀 있어 롤러가 돌면 마찰로 돈다.
+         조립 파일에서는 월 브래킷 안쪽으로 2 mm쯤 겹쳐 있어, 3 mm 떼어 놓는다 -->
+    <link name="muffler">
+      <pose>0 -0.00485 0.02825 0 0 0</pose>
+      <inertial>
+        <mass>0.03</mass>
+        <inertia><ixx>2.3e-5</ixx><iyy>8.6e-6</iyy><izz>2.3e-5</izz></inertia>
+      </inertial>
+      <visual name="v">
+        <pose>-0.00475 -0.048 -0.04025 1.5708 0 1.5708</pose>
+        <geometry><mesh><uri>model://roller_station/meshes/M1_round_straight-1.stl</uri></mesh></geometry>
+        <material><ambient>0.1 0.2 0.5 1</ambient><diffuse>0.18 0.43 0.82 1</diffuse><specular>0.9 0.9 0.9 1</specular></material>
+      </visual>
+      <collision name="c">
+        <pose>0 0 0 1.5708 0 0</pose>
+        <geometry><capsule><radius>0.018</radius><length>0.050</length></capsule></geometry>
+        <surface><friction><ode><mu>1.0</mu><mu2>1.0</mu2></ode></friction></surface>
+      </collision>
+    </link>
+
+    <plugin filename="ignition-gazebo-joint-controller-system" name="ignition::gazebo::systems::JointController">
+      <joint_name>roller1_joint</joint_name>
+      <topic>/sim/roller/cmd_vel</topic>
+    </plugin>
+    <plugin filename="ignition-gazebo-joint-controller-system" name="ignition::gazebo::systems::JointController">
+      <joint_name>roller2_joint</joint_name>
+      <topic>/sim/roller/cmd_vel</topic>
+    </plugin>
+    <!-- 머플러가 실제로 도는지 보려고 링크 자세를 낸다 -->
+    <plugin filename="ignition-gazebo-pose-publisher-system" name="ignition::gazebo::systems::PosePublisher">
+      <publish_link_pose>true</publish_link_pose>
+      <publish_nested_model_pose>false</publish_nested_model_pose>
+      <use_pose_vector_msg>true</use_pose_vector_msg>
+      <update_frequency>10</update_frequency>
+    </plugin>
+  </model>
+</sdf>

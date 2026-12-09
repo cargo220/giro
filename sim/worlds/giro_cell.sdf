@@ -1,7 +1,7 @@
 <?xml version="1.0"?>
 <!-- giro 셀 Gazebo(Fortress) 월드. 셀(테이블·벨트·카메라·두 팔)은 launch가 URDF로 따로 넣는다.
-     여기에는 물리·센서 시스템, 조명, 바닥, 그리고 벨트 위에 둘 시험용 부품만 있다.
-     부품 크기는 임시값이다. 카울은 링 반사 시뮬레이터의 80×60 mm 조각, 머플러는 원통으로 둔다. -->
+     여기에는 물리·센서 시스템, 조명, 바닥, 그리고 벨트 위에 둘 시험용 카울 조각만 있다.
+     카울은 링 반사 시뮬레이터의 80×60 mm 조각이다. 머플러는 롤러 스테이션 모델에 얹혀 같이 들어간다. -->
 <sdf version="1.8">
   <world name="giro_cell">
     <physics name="1ms" type="ignored">
@@ -40,9 +40,9 @@
       </link>
     </model>
 
-    <!-- 시험용 카울 조각. 카메라 바로 아래(원점)에 둔다 -->
+    <!-- 시험용 카울 조각. 카메라 아래는 롤러 스테이션 자리라 벨트 앞쪽에 둔다 -->
     <model name="cowl_test">
-      <pose>0 0 0.0065 0 0 0</pose>
+      <pose>0.20 0 0.0065 0 0 0</pose>
       <link name="link">
         <inertial><mass>0.03</mass>
           <inertia><ixx>1e-5</ixx><iyy>1e-5</iyy><izz>1e-5</izz></inertia>
@@ -55,19 +55,5 @@
       </link>
     </model>
 
-    <!-- 시험용 머플러. 벨트 폭 방향으로 눕힌 원통 -->
-    <model name="muffler_test">
-      <pose>0.20 0 0.025 1.5708 0 0</pose>
-      <link name="link">
-        <inertial><mass>0.05</mass>
-          <inertia><ixx>3e-5</ixx><iyy>3e-5</iyy><izz>1e-5</izz></inertia>
-        </inertial>
-        <collision name="c"><geometry><cylinder><radius>0.025</radius><length>0.10</length></cylinder></geometry></collision>
-        <visual name="v">
-          <geometry><cylinder><radius>0.025</radius><length>0.10</length></cylinder></geometry>
-          <material><ambient>0.1 0.2 0.5 1</ambient><diffuse>0.18 0.43 0.82 1</diffuse><specular>0.9 0.9 0.9 1</specular></material>
-        </visual>
-      </link>
-    </model>
   </world>
 </sdf>
