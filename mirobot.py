@@ -70,6 +70,22 @@ def parse_status(line):
             "pump": int(v[13])}
 
 
+def arm_setting(cfg, arm, key, default=None):
+    """팔 칸의 값, 없으면 맨 위 값, 그것도 없으면 default. None이 아닌 첫 값을 쓴다."""
+    for value in (cfg.get("arms", {}).get(arm, {}).get(key), cfg.get(key)):
+        if value is not None:
+            return value
+    return default
+
+
+def arm_for_controller(cfg, controller):
+    """controller가 그 이름인 첫 팔의 이름. 없으면 None이다."""
+    for name, a in cfg.get("arms", {}).items():
+        if a.get("controller") == controller:
+            return name
+    return None
+
+
 def load_config(path=None):
     path = path or ARMS_CONFIG
     if not path.exists():
@@ -87,7 +103,8 @@ def save_config(cfg, path=None):
 
 
 def open_serial(port, baud):
-    return serial.Serial(port, baud, timeout=0.02)
+    # exclusive=True는 포트에 flock 잠금을 건다. 우리 도구끼리는 두 번째가 열리지 않고 오류가 난다.
+    return serial.Serial(port, baud, timeout=0.02, exclusive=True)
 
 
 class Controller:
@@ -164,6 +181,17 @@ class Arm:
     def move_to(self, pose, feed=2000):
         self.send("M20 G90 G01 X%.2f Y%.2f Z%.2f A%.2f B%.2f C%.2f F%d" % (
             pose["x"], pose["y"], pose["z"], pose["a"], pose["b"], pose["c"], feed))
+
+    def goto(self, target, safe_z, feed):
+        """지금 자리에서 safe_z까지 올라 → 목표 위로 → 내려간다. 지금 자리를 못 읽으면 보내지 않고 False다."""
+        status = self.status()
+        if status is None:
+            return False
+        here = dict(status["pose"])
+        self.move_to(dict(here, z=max(here["z"], safe_z)), feed)
+        self.move_to(dict(target, z=max(target["z"], safe_z)), feed)
+        self.move_to(target, feed)
+        return True
 
     def pump(self, mode):
         self.send(PUMP[mode])
@@ -261,7 +289,7 @@ def main():
     try:
         return probe(args, cfg) if args.cmd == "probe" else show_status(args, cfg)
     except serial.SerialException as exc:
-        hint = " (라인이나 다른 프로그램이 포트를 쓰고 있으면 끈다)" if "busy" in str(exc).lower() else ""
+        hint = " (라인이나 다른 프로그램이 포트를 쓰고 있으면 끈다)" if any(w in str(exc).lower() for w in ("busy", "lock")) else ""
         print("포트를 열지 못했다: %s%s" % (exc, hint), file=sys.stderr)
         return 1
 

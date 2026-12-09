@@ -487,7 +487,7 @@ def main():
         port = find_camera_port(args.port or args.camera)
         cam, fw = open_camera(port, args.protocol, Log)
     except Exception as exc:
-        hint = " (OpenMV IDE가 포트를 쓰고 있으면 연결을 끊는다)" if "busy" in str(exc) else ""
+        hint = " (OpenMV IDE가 포트를 쓰고 있으면 연결을 끊는다)" if any(w in str(exc).lower() for w in ("busy", "lock")) else ""
         print("카메라를 열지 못했다: %s%s" % (exc, hint))
         return 1
 

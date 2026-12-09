@@ -44,7 +44,7 @@ STATUS_RE = re.compile(r"<(\w+),Angle\(ABCDXYZ\):[^,]+,[^,]+,[^,]+,([-\d.]+),")
 class Conveyor:
     def __init__(self, port, address=10, timeout=0.5):
         self.address = address
-        self.serial = serial.Serial(port, BAUD, timeout=timeout)
+        self.serial = serial.Serial(port, BAUD, timeout=timeout, exclusive=True)
 
     def send(self, command):
         # 주소가 -1이면 SDK처럼 "@주소"를 붙이지 않는다.
@@ -73,7 +73,7 @@ class ExboxConveyor:
     """다기능 컨트롤러의 D축 벨트. 시리얼은 안의 스레드 하나만 만진다."""
 
     def __init__(self, port):
-        self.serial = serial.Serial(port, EXBOX_BAUD, timeout=EXBOX_POLL)
+        self.serial = serial.Serial(port, EXBOX_BAUD, timeout=EXBOX_POLL, exclusive=True)
         self.value = 0
         self.state = None
         self.position = None

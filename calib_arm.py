@@ -345,7 +345,7 @@ def main():
     try:
         cam, _ = open_camera(find_camera_port(args.port or args.camera), "auto", Log)
     except Exception as exc:
-        hint = " (OpenMV IDE나 라인이 카메라를 쓰고 있으면 끈다)" if "busy" in str(exc) else ""
+        hint = " (OpenMV IDE나 라인이 카메라를 쓰고 있으면 끈다)" if any(w in str(exc).lower() for w in ("busy", "lock")) else ""
         print("카메라를 열지 못했다: %s%s" % (exc, hint))
         for ctrl in ctrls.values():
             ctrl.ser.close()

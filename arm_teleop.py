@@ -555,7 +555,7 @@ def main():
     try:
         ctrls, arms = mb.open_arms(cfg, only=start if args.only else None)
     except serial.SerialException as exc:
-        hint = " (라인이나 다른 프로그램이 포트를 쓰고 있으면 끈다)" if "busy" in str(exc).lower() else ""
+        hint = " (라인이나 다른 프로그램이 포트를 쓰고 있으면 끈다)" if any(w in str(exc).lower() for w in ("busy", "lock")) else ""
         print("포트를 열지 못했다: %s%s" % (exc, hint))
         return 1
     with Terminal() as term:

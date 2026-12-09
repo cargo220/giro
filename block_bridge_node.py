@@ -141,7 +141,7 @@ def main():
         node = BlockBridge()
     except Exception as exc:
         hint = ""
-        if "busy" in str(exc):
+        if any(w in str(exc).lower() for w in ("busy", "lock")):
             hint = " (OpenMV IDE 같은 다른 프로그램이 포트를 쓰고 있다. 연결을 끊고 다시 띄운다)"
         print("카메라를 열지 못했다: %s%s" % (exc, hint), file=sys.stderr)
         rclpy.shutdown()

@@ -118,6 +118,15 @@ def line(name, cfg=None):
     return lines[name]
 
 
+def line_for_controller(controller, cfg=None):
+    """controller를 쓰는 첫 라인의 (이름, 설정). 없으면 (None, None)이다."""
+    cfg = cfg or load()
+    for name, ln in cfg.get("lines", {}).items():
+        if ln.get("controller") == controller:
+            return name, ln
+    return None, None
+
+
 def report():
     cfg = load()
     for kind, key in KINDS.items():

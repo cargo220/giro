@@ -30,7 +30,7 @@ def read_fw_version(port, timeout=1.0, tries=3):
     """옛 프로토콜로 펌웨어 버전을 묻는다. 답이 없거나 말이 안 되면 None이다.
     포트를 열 수 없으면(IDE가 잡고 있는 등) SerialException을 그대로 낸다."""
     for _ in range(tries):
-        with serial.Serial(port, 921600, timeout=timeout) as s:
+        with serial.Serial(port, 921600, timeout=timeout, exclusive=True) as s:
             s.reset_input_buffer()
             s.write(struct.pack("<BBI", CMD, FW_VERSION, 12))
             data = s.read(12)
@@ -52,7 +52,7 @@ class LegacyCamera:
         self._decoder = codecs.getincrementaldecoder("utf-8")("ignore")
 
     def connect(self):
-        self.serial = serial.Serial(self.port, 921600, timeout=self.timeout)
+        self.serial = serial.Serial(self.port, 921600, timeout=self.timeout, exclusive=True)
         self.serial.reset_input_buffer()
 
     def disconnect(self):
