@@ -1,0 +1,208 @@
+#!/usr/bin/env python3
+# 셀 런치가 시리얼 포트를 쥐고 있을 때, 조종·보정 도구가 ROS로 팔을 다루게 하는 대리 객체다.
+# RosArm은 mirobot.Arm과 같은 이름·메서드를 가지고 /<팔>/state·cmd·done(String JSON)으로 말한다.
+# RosBlocks는 라인의 /blocks 토픽을 calib_arm.Blocks와 같은 모양으로 읽는다.
+# colcon 빌드 없이 ROS 2 Humble 환경을 불러온 셸에서 쓴다.
+
+import json
+import threading
+import time
+import uuid
+from collections import deque
+
+import rclpy
+from rclpy.executors import SingleThreadedExecutor
+from std_msgs.msg import Float32, String
+
+import calib_arm
+import devices
+
+STATE_FRESH_SEC = 1.0       # 이 시간 안에 상태를 받아야 믿는다
+MAX_DONE = 200              # 기억해 둘 done 개수
+
+
+class RosLink:
+    """rclpy 노드 하나와 그것을 돌리는 백그라운드 스레드. 다른 곳이 이미 rclpy.init을 했으면 init을 건너뛴다."""
+
+    def __init__(self, context=None):
+        self._own_init = False
+        if context is None and not rclpy.ok():
+            rclpy.init()
+            self._own_init = True
+        self.context = context
+        self.node = rclpy.create_node("arm_tool", context=context)
+        self.executor = SingleThreadedExecutor(context=context)
+        self.executor.add_node(self.node)
+        self.thread = threading.Thread(target=self.executor.spin, name="arm-tool-ros", daemon=True)
+        self.thread.start()
+        self._closed = False
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        self.executor.shutdown()
+        self.thread.join(timeout=3.0)
+        self.node.destroy_node()
+        if self._own_init and rclpy.ok():
+            rclpy.shutdown()
+
+
+class _Ctrl:
+    """Teleop이 arm.ctrl.pop_messages()로 부르는 자리다."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._lines = []
+
+    def add(self, line):
+        with self._lock:
+            self._lines.append(line)
+
+    def pop_messages(self):
+        with self._lock:
+            out, self._lines = self._lines, []
+            return out
+
+
+class RosArm:
+    def __init__(self, link, cfg, name, devices_cfg=None):
+        self.link = link
+        self.name = name
+        self.label = cfg["arms"][name].get("label", "")
+        self.controller = cfg["arms"][name].get("controller")
+        self.devices_cfg = devices_cfg
+        self.ctrl = _Ctrl()
+        self._lock = threading.Lock()
+        self._state = None          # (받은 시각, 사전)
+        self._last_seq = 0
+        self._done = {}
+        self._order = deque()
+        self._belt_pub = None
+        node = link.node
+        self.cmd_pub = node.create_publisher(String, "/%s/cmd" % name, 10)
+        node.create_subscription(String, "/%s/state" % name, self._on_state, 10)
+        node.create_subscription(String, "/%s/done" % name, self._on_done, 10)
+
+    # ----- 받기 -----
+    def _on_state(self, msg):
+        try:
+            st = json.loads(msg.data)
+        except ValueError:
+            return
+        if not isinstance(st, dict):
+            return
+        with self._lock:
+            self._state = (time.time(), st)
+            for entry in st.get("log") or []:
+                seq, line = entry[0], entry[1]
+                if seq > self._last_seq:
+                    self._last_seq = seq
+                    self.ctrl.add(line)
+
+    def _on_done(self, msg):
+        try:
+            done = json.loads(msg.data)
+        except ValueError:
+            return
+        if not isinstance(done, dict):
+            return
+        with self._lock:
+            cid = done.get("id")
+            if cid not in self._done:
+                self._order.append(cid)
+                while len(self._order) > MAX_DONE:
+                    self._done.pop(self._order.popleft(), None)
+            self._done[cid] = done
+        if not done.get("ok"):
+            self.ctrl.add(done.get("reason") or "작업 실패")
+
+    def status(self):
+        with self._lock:
+            got = self._state
+        if got is None or time.time() - got[0] > STATE_FRESH_SEC:
+            return None
+        st = got[1]
+        if st.get("pose") is None or st.get("joints") is None:
+            return None
+        return {"state": "Run" if st.get("job") is not None else st["state"],
+                "joints": dict(st["joints"]), "d": st["d"],
+                "pose": dict(st["pose"]), "pump": st["pump"]}
+
+    # ----- 보내기 -----
+    def send(self, cmd):
+        cid = uuid.uuid4().hex[:8]
+        self.cmd_pub.publish(String(data=json.dumps(dict(cmd, id=cid), ensure_ascii=False)))
+        return cid
+
+    def wait_done(self, cid, timeout):
+        end = time.time() + timeout
+        while True:
+            with self._lock:
+                if cid in self._done:
+                    return self._done[cid]
+            if time.time() >= end:
+                return None
+            time.sleep(0.02)
+
+    def jog(self, dx, dy, dz, dc, feed=None):
+        return self.send({"op": "jog", "dx": dx, "dy": dy, "dz": dz, "dc": dc})
+
+    def jog_joint(self, joint, deg, feed=None):
+        # 속도는 노드가 설정(joint_feed_deg_min)에서 정한다.
+        return self.send({"op": "jog_joint", "joint": joint, "deg": deg})
+
+    def goto(self, target, safe_z=None, feed=None):
+        # 안전 높이와 속도는 노드가 그 팔 설정으로 정한다.
+        return self.send({"op": "move", "pose": target})
+
+    def move_to(self, pose, feed=None):
+        return self.goto(pose, None, feed)
+
+    def pump(self, mode):
+        return self.send({"op": "pump", "mode": mode})
+
+    def home(self):
+        return self.send({"op": "home"})
+
+    def resume(self):
+        return self.send({"op": "resume"})
+
+    def belt(self, mm):
+        """이 팔 컨트롤러의 벨트(D축)를 mm만큼 옮긴다."""
+        if self._belt_pub is None:
+            _, line = devices.line_for_controller(self.controller, self.devices_cfg)
+            if line is None:
+                raise RuntimeError("컨트롤러 %s를 쓰는 라인이 없다" % self.controller)
+            ns = (line.get("namespace") or "").strip("/")
+            topic = "/%s/conveyor/move" % ns if ns else "/conveyor/move"
+            self._belt_pub = self.link.node.create_publisher(Float32, topic, 10)
+        self._belt_pub.publish(Float32(data=float(mm)))
+
+
+def open_ros_arms(cfg, only=None):
+    """(RosLink, {이름: RosArm})을 돌려준다. only를 주면 그 팔만 만든다."""
+    link = RosLink()
+    arms = {name: RosArm(link, cfg, name) for name in cfg["arms"] if only is None or name == only}
+    return link, arms
+
+
+class RosBlocks:
+    """calib_arm.Blocks와 같은 poll·latest·stable. 라인의 /blocks 문자열을 받아 add로 넣는다."""
+
+    def __init__(self, link, namespace=""):
+        self._blocks = calib_arm.Blocks(None, lambda s: None)
+        self._queue = deque()
+        topic = ("/%s/blocks" % namespace.strip("/")) if namespace else "/blocks"
+        link.node.create_subscription(String, topic, lambda m: self._queue.append((time.time(), m.data)), 10)
+
+    def poll(self):
+        while self._queue:
+            now, text = self._queue.popleft()
+            self._blocks.add(text, now)
+
+    def latest(self):
+        return self._blocks.latest()
+
+    def stable(self):
+        return self._blocks.stable()

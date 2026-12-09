@@ -86,10 +86,18 @@ class Blocks:
         for line in lines:
             line = line.strip()
             if line.startswith("BLOCKS"):
-                found = [(n, int(u), int(v)) for n, u, v in BLOCK_RE.findall(line)]
-                self.reads.append((now, found))
+                self.add(line[len("BLOCKS"):], now)
             elif "Traceback" in line or "Error" in line:
                 self.say("카메라: %s" % line)
+        self._trim(now)
+
+    def add(self, text, now):
+        """BLOCKS 뒤의 글("RED@160,120 …", 블럭이 없으면 "")을 읽어 한 번의 읽기로 넣는다."""
+        found = [(n, int(u), int(v)) for n, u, v in BLOCK_RE.findall(text)]
+        self.reads.append((now, found))
+        self._trim(now)
+
+    def _trim(self, now):
         while self.reads and self.reads[0][0] < now - 5.0:
             self.reads.popleft()
 
