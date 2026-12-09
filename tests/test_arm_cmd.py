@@ -48,12 +48,26 @@ class TagTest(unittest.TestCase):
 
 
 class DescribeTest(unittest.TestCase):
-    def test_block(self):
+    POSES = {"집는자리": {"pose": P}, "rework": {"pose": dict(P, x=170.0, z=60.0), "belt": "line2"}}
+
+    def test_block_without_poses(self):
         cmd = {"op": "pick_place", "pick": {"x": 230.4, "y": 10.2, "z": 55.0}, "place": {"name": "rework"}}
         self.assertEqual(arm_cmd.describe(cmd, "arm1", "RED"),
                          "arm1: 블럭 RED → X 230.4 Y 10.2 Z 55.0 집어서 rework에 놓는다")
 
-    def test_named(self):
+    def test_block_shows_belt_part_and_place_pose(self):
+        cmd = {"op": "pick_place", "pick": {"x": 230.4, "y": 10.2, "z": 55.0, "belt": "line1", "part": "cyl"},
+               "place": {"name": "rework"}}
+        text = arm_cmd.describe(cmd, "arm1", "RED", self.POSES)
+        for word in ("벨트 line1", "부품 cyl", "X 230.4 Y 10.2 Z 55.0", "rework(X 170.0 Y 120.0 Z 60.0, 벨트 line2)"):
+            self.assertIn(word, text)
+
+    def test_named_shows_both_poses(self):
+        cmd = {"op": "pick_place", "pick": {"name": "집는자리"}, "place": {"name": "rework"}}
+        self.assertEqual(arm_cmd.describe(cmd, "arm1", poses=self.POSES),
+                         "arm1: 집는자리(X 150.0 Y 120.0 Z 70.0) 자리에서 집어서 rework(X 170.0 Y 120.0 Z 60.0, 벨트 line2)에 놓는다")
+
+    def test_named_without_poses_falls_back_to_names(self):
         cmd = {"op": "pick_place", "pick": {"name": "집는자리"}, "place": {"name": "rework"}}
         self.assertEqual(arm_cmd.describe(cmd, "arm1"), "arm1: 집는자리 자리에서 집어서 rework에 놓는다")
 

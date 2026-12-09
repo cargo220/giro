@@ -57,14 +57,28 @@ def set_tag(poses, arm, name, line):
     return out
 
 
-def describe(cmd, arm="", block=""):
-    """확인 화면 한 줄. block은 카메라가 잡은 블럭 이름이다."""
+def _spot(name, poses):
+    """저장한 자리 이름 뒤에 좌표·높이와 벨트 표시를 붙인다. poses에 없으면 이름만이다."""
+    rec = (poses or {}).get(name)
+    if not rec:
+        return name
+    p = rec["pose"]
+    extra = ", 벨트 %s" % rec["belt"] if rec.get("belt") else ""
+    return "%s(X %.1f Y %.1f Z %.1f%s)" % (name, p["x"], p["y"], p["z"], extra)
+
+
+def describe(cmd, arm="", block="", poses=None):
+    """확인 화면 한 줄. block은 카메라가 잡은 블럭 이름, poses는 그 팔의 저장한 자리 사전이다."""
     pick, place = cmd["pick"], cmd["place"]["name"]
     if "name" in pick:
-        what = "%s 자리에서" % pick["name"]
+        what = "%s 자리에서" % _spot(pick["name"], poses)
     else:
         what = "블럭%s → X %.1f Y %.1f Z %.1f" % (" " + block if block else "", pick["x"], pick["y"], pick["z"])
-    text = "%s 집어서 %s에 놓는다" % (what, place)
+        if pick.get("belt"):
+            what += " 벨트 %s" % pick["belt"]
+        if pick.get("part"):
+            what += " 부품 %s" % pick["part"]
+    text = "%s 집어서 %s에 놓는다" % (what, _spot(place, poses))
     return "%s: %s" % (arm, text) if arm else text
 
 
@@ -187,7 +201,7 @@ def cmd_pick_place(args, cfg):
         if args.part and "name" not in pick:
             pick["part"] = args.part
         cmd = {"op": "pick_place", "pick": pick, "place": {"name": place}}
-        print(describe(cmd, args.arm, block_name))
+        print(describe(cmd, args.arm, block_name, poses))
         if input("보낼까? y를 누르면 팔이 움직인다 [y/N] ").strip().lower() != "y":
             print("취소")
             return 1
