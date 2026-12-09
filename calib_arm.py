@@ -29,6 +29,19 @@
 #   m        점 잡기 (처음은 픽셀, 다음은 팔 좌표)     e  잡던 픽셀·팔 좌표 취소, 없으면 마지막 점 지우기
 #   n        팔 좌표 먼저 잡기. 다음 m이 픽셀을 잡아 짝짓는다
 #   k        보정 결과와 점마다 오차                  o → y  카메라가 본 블럭 위로 팔이 가 본다(확인)
+#   v        벨트로 훑기. 팔은 두고 벨트로 부품을 옮기며 점을 모은다(아래)
+#
+# 벨트로 훑기 (v)
+#   부품은 벨트 위에서만 집으니, 벨트가 부품을 옮기게 하고 팔 좌표는 벨트가 간 거리로 계산한다.
+#   부품 팔 좌표 = 기준 점의 팔 좌표 + (지금 D − 기준 점의 D) × 벨트 방향(벨트 1 mm에 팔 X·Y가 움직이는 양)
+#   1. 부품을 롤러 가까이(롤러에 닿지 않게) 벨트 한쪽 가장자리에 둔다. n으로 컵을 부품 가운데에 대고
+#      팔 좌표를 잡고, 팔을 화면 밖으로 치운 뒤 m. 이 점이 기준 점이다
+#   2. v → 부품이 롤러에서 멀어지는 쪽 벨트 키(, 또는 .) → y. 벨트가 --belt-dir mm 옮긴다
+#   3. 부품을 건드리지 말고 컵을 다시 부품 가운데에 대고 m. 두 점으로 벨트 방향을 잰다
+#   4. 팔을 화면 밖으로 치우고 v → 같은 벨트 키 → y. 팔은 그대로 두고 벨트를 --belt-step mm씩 옮기며
+#      점을 모은다. 부품이 측정 범위 끝에 가까워지거나, 직선에서 벗어나거나, --belt-max mm를 가면 멈춘다
+#   5. 부품을 벨트 반대쪽 가장자리로 옮겨 1처럼 기준 점을 잡고, v로 그 줄을 훑는다(벨트 방향은 이미 안다)
+#   벨트만 움직이고 팔은 움직이지 않는다. 아무 키나 누르면 지금 칸을 마치고 멈춘다.
 # 팔 조종 키는 arm_teleop.py와 같다(w s a d r f z c + - p b h u q …).
 # j로 관절 모드를 켜면 1~6으로 관절을 고르고 w s로 그 관절만 돌린다. 직교 이동이 한계에 걸릴 때 쓴다.
 #
@@ -65,7 +78,67 @@ BLOCK_RE = re.compile(r"([A-Z]+)@(-?\d+),(-?\d+)")
 STABLE_SEC = 1.0
 STABLE_PX = 3.0
 MIN_READS = 3
-CALIB_HELP = "m 점 잡기  n 팔 좌표 먼저  e 취소/지우기  k 결과  o→y 블럭 위로 가 보기"
+CALIB_HELP = "m 점 잡기  n 팔 좌표 먼저  e 취소/지우기  k 결과  o→y 블럭 위로 가 보기  v 벨트로 훑기"
+# 벨트로 훑기의 기본값(mm). 명령 줄에서 바꾼다.
+BELT_STEP_MM = 8.0       # 한 칸
+BELT_DIR_MM = 30.0       # 벨트 방향을 잴 때 옮기는 거리
+BELT_MAX_MM = 80.0       # 한 줄에서 옮기는 최대 거리
+BELT_SETTLE_SEC = 0.3    # 벨트가 선 뒤 부품이 가라앉기를 기다리는 시간. 그 뒤 STABLE_SEC 동안 읽은 자리를 쓴다
+BELT_WAIT_SEC = 8.0      # 한 칸이 끝나기까지, 또는 끝난 뒤 부품을 다시 잡기까지 기다리는 최대 시간
+BELT_D_TOL = 0.1         # 벨트 위치(D)가 같다고 보는 차이
+BELT_LINE_PX = 3.0       # 벨트 점이 지금까지의 직선에서 이만큼 벗어나면 넣지 않고 멈춘다
+BELT_EDGE_PX = 10.0      # 다음 칸 예상 자리가 측정 범위 끝에서 이만큼 안쪽이 아니면 멈춘다
+# 벨트 1 mm에 팔이 움직인 거리가 이 범위 밖이면 컵을 댄 자리가 틀렸을 수 있다고 알린다.
+BELT_SCALE_OK = (0.85, 1.15)
+ROI_RE = re.compile(r"^(?:SEARCH_ROI|OBJ_ROI) = \((\d+), (\d+), (\d+), (\d+)\)", re.M)
+
+
+def board_roi(script):
+    """카메라 스크립트의 측정 범위 (x, y, w, h). 찾지 못하면 None."""
+    m = ROI_RE.search(script.read_text(encoding="utf-8"))
+    return tuple(int(v) for v in m.groups()) if m else None
+
+
+def belt_vector(points):
+    """가장 최근에 벨트 방향을 잰 점에서 벨트 1 mm당 팔 (X, Y) 이동을 돌려준다. 없으면 None.
+    방향을 잰 점은 기준 점(belt_from)과 같은 놓임에서 벨트만 옮긴 뒤 사람이 컵을 대어 잡은 점이다."""
+    for p in reversed(points):
+        ref = p.get("belt_from")
+        if p.get("source") == "belt-dir" and ref and p.get("d") is not None:
+            dd = p["d"] - ref["d"]
+            if abs(dd) >= 1.0:
+                return ((p["x"] - ref["x"]) / dd, (p["y"] - ref["y"]) / dd)
+    return None
+
+
+def belt_xy(ref, vec, d):
+    """기준 점에서 벨트가 d까지 갔을 때 부품의 팔 (X, Y)."""
+    dd = d - ref["d"]
+    return ref["x"] + dd * vec[0], ref["y"] + dd * vec[1]
+
+
+def inside(roi, uv, margin):
+    """(u, v)가 측정 범위 roi (x, y, w, h)의 가장자리에서 margin px 넘게 안쪽인지."""
+    x, y, w, h = roi
+    return x + margin <= uv[0] <= x + w - margin and y + margin <= uv[1] <= y + h - margin
+
+
+def line_predict(seen, d):
+    """(D, u, v) 기록을 직선으로 맞춰 D에서의 (u, v)를 낸다. 점이 둘보다 적으면 None."""
+    if len(seen) < 2:
+        return None
+    ds = [s[0] for s in seen]
+    mean_d = sum(ds) / len(ds)
+    var = sum((x - mean_d) ** 2 for x in ds)
+    if var <= 0:
+        return None
+    out = []
+    for k in (1, 2):
+        vals = [s[k] for s in seen]
+        mean_v = sum(vals) / len(vals)
+        slope = sum((x - mean_d) * (y - mean_v) for x, y in zip(ds, vals)) / var
+        out.append(mean_v + slope * (d - mean_d))
+    return tuple(out)
 
 
 class Blocks:
@@ -138,19 +211,35 @@ class Calib(at.Teleop):
         self.part = part
         self.points = points
         self.pixel = None        # 잡아 둔 픽셀 (이름, u, v). 다음 m에서 팔 좌표와 짝짓는다
+        self.pixel_d = None      # 그 픽셀을 잡을 때의 벨트 위치(D)
         self.arm_pose = None     # n으로 먼저 잡은 팔 좌표. 다음 m에서 픽셀과 짝짓는다
+        self.arm_d = None        # 그 팔 좌표를 잡을 때의 벨트 위치(D)
         self.move_to = None      # o 뒤에 y를 기다리는 목표 자리
+        self.belt_run = None         # 벨트로 훑기(v) 진행 상태
+        self.belt_opts = {"step": BELT_STEP_MM, "dir": BELT_DIR_MM, "max": BELT_MAX_MM}
+        self.roi = None          # 카메라 측정 범위 (x, y, w, h). 모르면 None
 
     def fitted(self):
         return ac.summarize(self.points)
 
-    def add_point(self, name, u, v, p):
-        self.points.append({"u": u, "v": v, "block": name, "x": p["x"], "y": p["y"], "z": p["z"],
-                            "time": datetime.now().astimezone().isoformat(timespec="seconds")})
+    def current_d(self):
+        return None if self.status is None else self.status.get("d")
+
+    def add_point(self, name, u, v, p, extra=None):
+        point = {"u": u, "v": v, "block": name, "x": p["x"], "y": p["y"], "z": p["z"],
+                 "time": datetime.now().astimezone().isoformat(timespec="seconds")}
+        point.update(extra or {})
+        self.points.append(point)
         ac.save(self.path, self.arm.name, self.camera, self.points, self.part)
-        self.term.say("점 %d: 픽셀 (%d, %d) → 팔 X %.2f Y %.2f Z %.2f  저장 %s" % (
-            len(self.points), u, v, p["x"], p["y"], p["z"], self.path.name))
+        how = {"belt": " (벨트로 계산)", "belt-dir": " (벨트 방향 재기)"}.get(point.get("source"), "")
+        self.term.say("점 %d%s: 픽셀 (%d, %d) → 팔 X %.2f Y %.2f Z %.2f  저장 %s" % (
+            len(self.points), how, u, v, p["x"], p["y"], p["z"], self.path.name))
         self.show_fit(short=True)
+
+    def belt_moved(self, d0):
+        """d0을 잡은 뒤 벨트가 움직였으면 True. 둘 중 하나라도 모르면 따지지 않는다."""
+        d = self.current_d()
+        return d0 is not None and d is not None and abs(d - d0) > BELT_D_TOL
 
     def mark_arm_first(self):
         """팔 끝이 이미 블럭 위에 있을 때. 팔 좌표를 먼저 잡고, 팔을 치운 뒤 m으로 픽셀을 잡는다."""
@@ -162,19 +251,23 @@ class Calib(at.Teleop):
             self.term.say(why or "팔이 움직이는 중이다. 멈춘 뒤 n")
             return
         self.arm_pose = dict(self.status["pose"])
+        self.arm_d = self.current_d()
         p = self.arm_pose
         self.term.say("팔 좌표 잡음: X %.2f Y %.2f Z %.2f. 블럭을 건드리지 말고 팔을 올려 카메라 화면 밖으로"
                       " 치운 뒤 m. 취소는 e" % (p["x"], p["y"], p["z"]))
 
     def mark(self):
         if self.arm_pose is not None:
+            if self.belt_moved(self.arm_d):
+                self.term.say("팔 좌표를 잡은 뒤 벨트가 움직였다. e로 취소하고 다시 잡는다")
+                return
             got = self.blocks.stable()
             if isinstance(got, str):
                 self.term.say(got)
                 return
             name, u, v = got
             p, self.arm_pose = self.arm_pose, None
-            self.add_point(name, u, v, p)
+            self.add_point(name, u, v, p, {"d": self.arm_d, "source": "manual"})
             return
         if self.pixel is None:
             got = self.blocks.stable()
@@ -184,18 +277,31 @@ class Calib(at.Teleop):
                 self.term.say(got)
                 return
             self.pixel = got
+            self.pixel_d = self.current_d()
             self.term.say("픽셀 잡음: %s (%d, %d). 팔 끝을 블럭 가운데 바로 위로 옮긴 뒤 m. 취소는 e" % got)
             return
         why = self.ready()
         if why is not None:
             self.term.say(why or "팔이 움직이는 중이다. 멈춘 뒤 m")
             return
+        if self.belt_moved(self.pixel_d):
+            self.term.say("픽셀을 잡은 뒤 벨트가 움직였다. e로 취소하고 다시 잡는다")
+            return
         name, u, v = self.pixel
         self.pixel = None
-        self.add_point(name, u, v, self.status["pose"])
+        extra = {"d": self.pixel_d, "source": "manual"}
+        teach = self.belt_run is not None and self.belt_run["phase"] == "teach"
+        if teach:
+            ref = self.belt_run["ref"]
+            extra.update(source="belt-dir", belt_from={k: ref[k] for k in ("x", "y", "z", "d")})
+        self.add_point(name, u, v, self.status["pose"], extra)
+        if teach:
+            self.finish_belt_dir()
 
     def erase(self):
-        if self.pixel is not None:
+        if self.belt_run is not None and self.belt_run["phase"] == "teach":
+            self.end_belt("벨트 방향 재기 취소")
+        elif self.pixel is not None:
             self.pixel = None
             self.term.say("잡던 픽셀 취소")
         elif self.arm_pose is not None:
@@ -220,8 +326,9 @@ class Calib(at.Teleop):
             return
         for i, (p, e) in enumerate(zip(self.points, f["errors_mm"]), 1):
             le = "-" if f["loo_mm"] is None else "%.1f" % f["loo_mm"][i - 1]
-            self.term.say("  %d  픽셀 (%3d, %3d)  팔 (%7.2f, %7.2f)  오차 %.1f  한 점 뺀 %s" % (
-                i, p["u"], p["v"], p["x"], p["y"], e, le))
+            tag = {"belt": "  벨트", "belt-dir": "  방향"}.get(p.get("source"), "")
+            self.term.say("  %d  픽셀 (%3d, %3d)  팔 (%7.2f, %7.2f)  오차 %.1f  한 점 뺀 %s%s" % (
+                i, p["u"], p["v"], p["x"], p["y"], e, le, tag))
 
     def ask_move(self):
         f = self.fitted()
@@ -268,6 +375,172 @@ class Calib(at.Teleop):
             return
         self.sent("블럭 위로 가기", "pose")
 
+    # ---- 벨트로 훑기 (v) ----
+
+    def belt_anchor(self):
+        """(기준 점, None)이나 (None, 못 쓰는 이유). 마지막 점이 사람이 잡은 점이고, 그 뒤 벨트와 부품이 그대로여야 한다."""
+        if not self.points:
+            return None, "기준 점이 없다. 부품 가운데에 n으로 팔 좌표를 잡고, 팔을 치운 뒤 m"
+        ref = self.points[-1]
+        if ref.get("source") not in ("manual", "belt-dir") or ref.get("d") is None:
+            return None, "마지막 점이 벨트 위치를 적은 수동 점이 아니다. 부품 가운데에 점을 다시 잡는다"
+        d = self.current_d()
+        if d is None or abs(d - ref["d"]) > BELT_D_TOL:
+            return None, "마지막 점을 잡은 뒤 벨트가 움직였다. 부품 가운데에 점을 다시 잡는다"
+        got = self.blocks.stable()
+        if isinstance(got, str):
+            return None, got
+        if abs(got[1] - ref["u"]) > STABLE_PX or abs(got[2] - ref["v"]) > STABLE_PX:
+            return None, ("카메라가 본 부품 (%d, %d)이 마지막 점 자리 (%d, %d)와 다르다. 팔을 화면 밖으로 치웠는지,"
+                          " 부품이 밀리지 않았는지 본다" % (got[1], got[2], ref["u"], ref["v"]))
+        return ref, None
+
+    def belt_key(self):
+        if self.belt_run is not None:
+            self.end_belt("벨트로 훑기 멈춤")
+            return
+        if self.stopped():
+            return
+        if self.pixel is not None or self.arm_pose is not None:
+            self.term.say("잡던 점이 있다. m으로 마치거나 e로 취소한 뒤 v")
+            return
+        why = self.ready()
+        if why is not None:
+            self.term.say(why or "팔이 움직이는 중이다. 멈춘 뒤 v")
+            return
+        ref, why = self.belt_anchor()
+        if ref is None:
+            self.term.say(why)
+            return
+        vec = belt_vector(self.points)
+        self.belt_run = {"phase": "choose", "ref": ref, "vec": vec, "mode": "sweep" if vec else "dir"}
+        self.term.say("벨트로 훑기: 부품이 롤러에서 멀어지는 쪽 벨트 키를 누른다. ,(D−) 또는 .(D+). 다른 키는 취소")
+
+    def belt_choose(self, key):
+        run = self.belt_run
+        if key not in (",", "."):
+            self.end_belt("벨트로 훑기 취소")
+            return
+        run["sign"] = -1.0 if key == "," else 1.0
+        run["phase"] = "confirm"
+        o = self.belt_opts
+        if run["mode"] == "dir":
+            self.term.say("벨트 방향 재기: 벨트를 %+g mm 옮긴 뒤 멈춘다. 그다음 컵을 부품 가운데에 대고 m."
+                          " 팔은 움직이지 않는다. 부품이 롤러에 닿지 않을 쪽인지 보고 y, 아니면 아무 키"
+                          % (run["sign"] * o["dir"]))
+        else:
+            vx, vy = run["vec"]
+            self.term.say("이 줄 훑기: 벨트를 %+g mm씩 최대 %g mm 옮기며 점을 모은다(벨트 1 mm에 팔 X %+.3f Y %+.3f)."
+                          " 팔은 움직이지 않는다. 아무 키나 누르면 멈춘다. y로 시작, 아니면 아무 키"
+                          % (run["sign"] * o["step"], o["max"], vx, vy))
+
+    def belt_begin(self):
+        run = self.belt_run
+        why = self.ready()
+        if why is not None:
+            self.end_belt("벨트로 훑기 취소: %s" % (why or "팔이 움직이는 중이다"))
+            return
+        ref = run["ref"]
+        run.update(seen=[(ref["d"], ref["u"], ref["v"])], traveled=0.0, added=0)
+        mm = self.belt_opts["dir"] if run["mode"] == "dir" else self.belt_opts["step"]
+        self.belt_move(run["sign"] * mm)
+
+    def belt_move(self, mm):
+        run = self.belt_run
+        if self.stopped():
+            self.end_belt("벨트로 훑기 멈춤")
+            return
+        run["expect_d"] = self.current_d() + mm
+        run["last_mm"] = mm
+        try:
+            self.arm.belt(mm)
+        except Exception as exc:
+            self.end_belt("벨트 명령을 보내지 못했다: %s" % exc)
+            return
+        self.sent("벨트 %+g mm" % mm, "d")
+        run["phase"] = "move"
+        run["deadline"] = time.time() + BELT_WAIT_SEC
+
+    def tick(self, now):
+        """벨트로 훑는 중이면 벨트가 섰는지, 부품을 다시 잡았는지 본다. 메인 루프가 자주 부른다."""
+        run = self.belt_run
+        if run is None:
+            return
+        if run["phase"] == "move":
+            why = self.ready()
+            if why:
+                self.end_belt("벨트로 훑기 멈춤: %s" % why)
+            elif why is None:
+                d = self.current_d()
+                if d is None or abs(d - run["expect_d"]) > BELT_D_TOL:
+                    self.end_belt("벨트가 %+g mm 가야 하는데 D가 %s다(예상 %.2f). 멈춘다" % (
+                        run["last_mm"], "모름" if d is None else "%.2f" % d, run["expect_d"]))
+                    return
+                run["phase"] = "settle"
+                run["look_at"] = now + BELT_SETTLE_SEC + STABLE_SEC
+                run["deadline"] = run["look_at"] + BELT_WAIT_SEC
+            elif now > run["deadline"]:
+                self.end_belt("벨트가 %.0f초 안에 서지 않았다. 멈춘다" % BELT_WAIT_SEC)
+        elif run["phase"] == "settle" and now >= run["look_at"]:
+            got = self.blocks.stable()
+            if not isinstance(got, str):
+                self.belt_seen(got)
+            elif now > run["deadline"]:
+                self.end_belt("벨트를 옮긴 뒤 부품을 다시 잡지 못했다: %s" % got)
+
+    def belt_seen(self, got):
+        run = self.belt_run
+        name, u, v = got
+        d = self.current_d()
+        if run["mode"] == "dir":
+            run["phase"] = "teach"
+            self.pixel, self.pixel_d = got, d
+            self.term.say("벨트 방향을 잴 차례: 부품 (%d, %d)을 건드리지 말고 컵을 부품 가운데에 대고 m."
+                          " 그만두려면 e" % (u, v))
+            return
+        pred = line_predict(run["seen"], d)
+        if pred is not None and max(abs(pred[0] - u), abs(pred[1] - v)) > BELT_LINE_PX:
+            self.end_belt("부품 자리 (%d, %d)가 지금까지의 직선 (%.0f, %.0f)에서 벗어났다. 측정 범위 끝에 걸렸거나"
+                          " 부품이 미끄러졌다. 이 점은 넣지 않고 멈춘다. %d점을 모았다" % (
+                              u, v, pred[0], pred[1], run["added"]))
+            return
+        ref = run["ref"]
+        x, y = belt_xy(ref, run["vec"], d)
+        self.add_point(name, u, v, {"x": x, "y": y, "z": ref["z"]}, {
+            "d": d, "source": "belt", "belt_from": {k: ref[k] for k in ("x", "y", "z", "d")}})
+        run["seen"].append((d, u, v))
+        run["added"] += 1
+        run["traveled"] += abs(run["last_mm"])
+        step = run["sign"] * self.belt_opts["step"]
+        if run["traveled"] + abs(step) > self.belt_opts["max"] + 1e-6:
+            self.end_belt("줄 끝: 벨트 %g mm를 가며 %d점을 모았다" % (run["traveled"], run["added"]))
+            return
+        nxt = line_predict(run["seen"], d + step)
+        if nxt is not None and self.roi is not None and not inside(self.roi, nxt, BELT_EDGE_PX):
+            self.end_belt("다음 칸 예상 자리 (%.0f, %.0f)가 측정 범위 끝에 가까워 멈춘다. %d점을 모았다" % (
+                nxt[0], nxt[1], run["added"]))
+            return
+        self.belt_move(step)
+
+    def finish_belt_dir(self):
+        vec = belt_vector(self.points)
+        self.belt_run = None
+        if vec is None:
+            self.term.say("벨트 방향을 재지 못했다. 두 점의 벨트 위치 차이가 너무 작다")
+            return
+        scale = (vec[0] ** 2 + vec[1] ** 2) ** 0.5
+        self.term.say("벨트 방향: 벨트 1 mm에 팔 X %+.3f Y %+.3f (거리 %.3f mm)" % (vec[0], vec[1], scale))
+        if not BELT_SCALE_OK[0] <= scale <= BELT_SCALE_OK[1]:
+            self.term.say("벨트 1 mm에 팔이 %.2f mm 움직였다. 1에서 많이 벗어나 컵을 댄 자리가 틀렸을 수 있다."
+                          " e로 이 점을 지우고 다시 잰다" % scale)
+        self.term.say("팔을 화면 밖으로 치운 뒤 v → 같은 벨트 키 → y로 이 줄을 훑는다")
+
+    def end_belt(self, msg):
+        if self.belt_run is not None and self.belt_run["phase"] == "teach":
+            self.pixel = None   # 벨트 방향 재기로 자동으로 잡은 픽셀이다. 남겨 두면 다음 m과 짝지어진다
+        self.belt_run = None
+        self.term.say(msg)
+
     def on_key(self, key):
         if self.move_to is not None:
             target, self.move_to = self.move_to, None
@@ -275,6 +548,24 @@ class Calib(at.Teleop):
                 self.go(target)
             else:
                 self.term.say("블럭 위로 가기 취소")
+            return True
+        if self.belt_run is not None:
+            phase = self.belt_run["phase"]
+            if phase == "choose":
+                self.belt_choose(key)
+                return True
+            if phase == "confirm":
+                if key == "y":
+                    self.belt_begin()
+                else:
+                    self.end_belt("벨트로 훑기 취소")
+                return True
+            if phase in ("move", "settle"):
+                self.end_belt("벨트로 훑기 멈춤 (키를 눌렀다). 보낸 칸은 끝까지 간다")
+                return True
+            # teach: 팔을 옮겨 컵을 대야 하니 조종 키·m·e·v를 그대로 받는다
+        if key == "v":
+            self.belt_key()
             return True
         if key == "m":
             self.mark()
@@ -306,6 +597,12 @@ class Calib(at.Teleop):
             text += " | 픽셀 잡음→팔 옮기고 m"
         if self.arm_pose is not None:
             text += " | 팔 잡음→팔 치우고 m"
+        if self.belt_run is not None:
+            text += " | 벨트 훑기: %s" % {"choose": "벨트 키 고르기", "confirm": "y 기다림",
+                                         "move": "벨트 옮기는 중", "settle": "부품 보는 중",
+                                         "teach": "컵 대고 m"}[self.belt_run["phase"]]
+            if self.belt_run["phase"] in ("move", "settle") and self.belt_run["mode"] == "sweep":
+                text += " %d점" % self.belt_run["added"]
         return "%s %s" % (self.arm.name, text)
 
 
@@ -348,6 +645,7 @@ def run_ros(args, cfg, path, points, camera):
         blocks = RosBlocks(link, (line or {}).get("namespace", ""))
         with Terminal() as term:
             tele = Calib(cfg, arms, args.arm, term, blocks, path, camera, points, args.part)
+            tele.belt_opts = belt_opts(args)
             term.say("보정 %s ↔ %s, 점 %d개로 시작 (%s). 컨트롤러 노드를 거친다 (cell.sh)" % (
                 args.arm, camera, len(points), path.name))
             term.say(CALIB_HELP)
@@ -363,6 +661,7 @@ def run_ros(args, cfg, path, points, camera):
                         tele.arm.pump("off")
                         tele.blow_off_at = None
                     blocks.poll()
+                    tele.tick(now)
                     term.show(tele.status_line())
                     key = term.key(0.02)
                     if key and not tele.on_key(key):
@@ -373,6 +672,10 @@ def run_ros(args, cfg, path, points, camera):
         link.close()
     print("점 %d개, %s" % (len(points), path))
     return 0
+
+
+def belt_opts(args):
+    return {"step": args.belt_step, "dir": args.belt_dir, "max": args.belt_max}
 
 
 def main():
@@ -386,7 +689,17 @@ def main():
     ap.add_argument("--ros", action="store_true", help="포트·카메라 대신 cell.sh로 띄운 컨트롤러 노드와 /blocks를 쓴다")
     ap.add_argument("--detect", choices=sorted(BOARD_SCRIPTS), default="block",
                     help="block: 다섯 색 블럭(camera-ros.py), obj: 벨트보다 밝은 물건(camera-obj.py)")
+    ap.add_argument("--belt-step", type=float, default=BELT_STEP_MM, help="벨트로 훑기(v) 한 칸 mm")
+    ap.add_argument("--belt-dir", type=float, default=BELT_DIR_MM, help="벨트 방향을 잴 때 옮기는 mm")
+    ap.add_argument("--belt-max", type=float, default=BELT_MAX_MM, help="벨트로 훑기 한 줄 최대 mm")
     args = ap.parse_args()
+    for name in ("belt_step", "belt_dir", "belt_max"):
+        if not 0 < getattr(args, name) <= 200:
+            print("--%s는 0보다 크고 200 이하 mm다: %g" % (name.replace("_", "-"), getattr(args, name)))
+            return 1
+    if args.belt_dir < 5:
+        print("--belt-dir가 너무 짧다. 벨트 방향을 재려면 5 mm 이상 옮긴다")
+        return 1
     board_script = BOARD_SCRIPTS[args.detect]
     if args.ros and args.detect != "block":
         print("--ros에서는 --detect를 무시한다. 카메라 스크립트는 런치의 detect:=로 고른다")
@@ -435,6 +748,8 @@ def main():
     with Terminal() as term:
         blocks = Blocks(cam, term.say)
         tele = Calib(cfg, arms, args.arm, term, blocks, path, args.camera, points, args.part)
+        tele.belt_opts = belt_opts(args)
+        tele.roi = board_roi(board_script)
         try:
             term.say("카메라에 %s를 올린다. 노출을 잡을 때까지 몇 초 걸린다" % board_script.name)
             start_camera(cam, board_script)
@@ -451,6 +766,7 @@ def main():
                     tele.arm.pump("off")
                     tele.blow_off_at = None
                 blocks.poll()
+                tele.tick(now)
                 term.show(tele.status_line())
                 key = term.key(0.02)
                 if key and not tele.on_key(key):
