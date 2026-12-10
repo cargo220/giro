@@ -1,0 +1,120 @@
+#!/usr/bin/env python3
+# 롤러 위 원기둥 검사 사진을 벨트 위치와 함께 모은다(ROS 노드). 셀(cell.sh)과 같이 띄운다.
+#
+#   source /opt/ros/humble/setup.bash && export ROS_DOMAIN_ID=27
+#   python3 inspect_record.py                  # line1, 벨트 2 mm마다 한 장
+#   python3 inspect_record.py --step-mm 1.0    # 더 촘촘히
+#
+# 라인(line_controller_node.py roller_inspect)이 롤러 검사 중(line/inspect의 active이고 done이 아님)이고 팔이 일하지
+# 않을 때(line/arm_busy False)만 찍는다. 팔이 롤러 위에 있으면 위 조명을 가리기 때문이다(2026-12-10 Lee).
+# 벨트는 돌면서 찍는다. 노출 8.3 ms에 12 mm/s면 한 장 찍는 동안 0.1 mm 움직인다.
+#
+# 원기둥 하나마다 dataset/inspect/<시각>/에 frame-0001.png …와 meta.jsonl을 남긴다. meta 한 줄은
+#   {"file", "time", "d"(벨트 위치 mm), "angle_deg"(롤러에 올린 뒤 처음 찍은 장에서 돈 각도, 0~360), "range_mm"}
+# 각도 = (d − 첫 장의 d) ÷ rev_mm × 360. 뒤로 돌면 각도가 줄어든다(같은 각도를 다시 찍은 장도 남는다).
+# 사진은 카메라 노드(block_bridge_node.py)가 보내는 화면(camera/image_raw) 그대로라 해상도가 그 화면과 같다.
+# 판정(정상·불량)은 이 사진으로 따로 한다(카메라 작업 쪽 설계 docs/superpowers/specs/2026-12-10-part-vision-design.md).
+
+import argparse
+import json
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+OUT = ROOT / "dataset" / "inspect"
+
+
+class InspectRecorder:
+    """한 장마다 찍을지 정하고, 원기둥(검사 한 번)마다 폴더를 나눈다. 파일 쓰기는 save(path, image)로 넘겨받는다."""
+
+    def __init__(self, out_dir, save, rev_mm=113.1, step_mm=2.0, clock=time.time):
+        self.out_dir = Path(out_dir)
+        self.save = save
+        self.rev_mm = rev_mm
+        self.step_mm = step_mm
+        self.clock = clock
+        self.run_dir = None
+        self.d0 = None
+        self.last_d = None
+        self.count = 0
+
+    def on_frame(self, image, d, insp, arm_busy):
+        """화면 한 장. 찍었으면 meta 사전, 아니면 None."""
+        active = bool(insp and insp.get("active") and not insp.get("done"))
+        if not active:
+            self.run_dir = None         # 검사가 끝나거나 롤러가 비면 다음 원기둥은 새 폴더
+            return None
+        if arm_busy or d is None or image is None:
+            return None
+        if self.run_dir is None:
+            self.run_dir = self.out_dir / time.strftime("%Y%m%d-%H%M%S", time.localtime(self.clock()))
+            self.run_dir.mkdir(parents=True, exist_ok=True)
+            self.d0, self.last_d, self.count = d, None, 0
+        if self.last_d is not None and abs(d - self.last_d) < self.step_mm:
+            return None
+        self.count += 1
+        name = "frame-%04d.png" % self.count
+        self.save(self.run_dir / name, image)
+        meta = {"file": name, "time": round(self.clock(), 3), "d": round(d, 2),
+                "angle_deg": round(((d - self.d0) / self.rev_mm * 360.0) % 360.0, 1),
+                "range_mm": insp.get("range_mm")}
+        with open(self.run_dir / "meta.jsonl", "a", encoding="utf-8") as f:
+            f.write(json.dumps(meta, ensure_ascii=False) + "\n")
+        self.last_d = d
+        return meta
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="롤러 검사 사진을 벨트 위치와 함께 모은다")
+    ap.add_argument("--line", default="line1", help="라인 이름(config/devices.json)")
+    ap.add_argument("--step-mm", type=float, default=2.0, help="벨트가 이만큼 움직일 때마다 한 장(2 mm ≈ 6.4°)")
+    ap.add_argument("--rev-mm", type=float, default=113.1, help="원기둥 한 바퀴에 드는 벨트 거리")
+    ap.add_argument("--out", default=str(OUT), help="저장 폴더")
+    args = ap.parse_args(argv)
+
+    import cv2
+    import numpy as np
+    import rclpy
+    from rclpy.node import Node
+    from sensor_msgs.msg import Image
+    from std_msgs.msg import Bool, Float32, String
+    import devices
+
+    ns = (devices.line(args.line).get("namespace") or "").strip("/")
+    topic = (lambda t: "/%s/%s" % (ns, t)) if ns else (lambda t: "/" + t)
+
+    def save(path, img):
+        cv2.imwrite(str(path), cv2.cvtColor(img, cv2.COLOR_RGB2BGR))
+
+    rec = InspectRecorder(args.out, save, rev_mm=args.rev_mm, step_mm=args.step_mm)
+    latest = {"d": None, "insp": None, "busy": False}
+    rclpy.init()
+    node = Node("inspect_record")
+
+    def on_image(msg):
+        if msg.encoding != "rgb8":
+            return
+        img = np.frombuffer(bytes(msg.data), dtype=np.uint8).reshape(msg.height, msg.width, 3)
+        meta = rec.on_frame(img, latest["d"], latest["insp"], latest["busy"])
+        if meta:
+            print("%s  d %.1f mm  %.0f°" % (meta["file"], meta["d"], meta["angle_deg"]), flush=True)
+
+    node.create_subscription(Image, topic("camera/image_raw"), on_image, 1)
+    node.create_subscription(Float32, topic("conveyor/position"), lambda m: latest.__setitem__("d", m.data), 10)
+    node.create_subscription(String, topic("line/inspect"), lambda m: latest.__setitem__("insp", json.loads(m.data)), 10)
+    node.create_subscription(Bool, topic("line/arm_busy"), lambda m: latest.__setitem__("busy", m.data), 10)
+    print("롤러 검사 사진 모으기: %s, 벨트 %.1f mm마다, %s에 저장. Ctrl+C로 끝낸다" % (args.line, args.step_mm, args.out))
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

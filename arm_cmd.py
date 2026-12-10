@@ -128,13 +128,31 @@ def line_params(line_name):
 
 
 def stop_gap(got, line_cfg):
-    """보인 부품(이름, u, v, …) 여러 장의 가운데값이 라인의 자동 정렬 자리에서 벨트 방향으로 비킨 픽셀과 그 자리.
-    라인 설정에 정렬 자리가 없으면 (None, None)이다."""
-    i, key = (1, "center_x") if line_cfg.get("axis", "y") == "x" else (2, "center_y")
-    if key not in line_cfg or not got:
+    """보인 부품(이름, u, v, 모양 값) 여러 장이 라인의 자동 정렬 자리에서 벨트 방향으로 비킨 픽셀과 그 자리.
+    라인이 앞 끝으로 세우면(align_on: lead) 둘레 사각형(bx·by·w·h)의 앞 끝을, 아니면 가운데를 본다.
+    정렬 자리나 앞 끝 값이 없으면 (None, None)이다."""
+    axis_x = line_cfg.get("axis", "y") == "x"
+    if not got:
         return None, None
-    vals = sorted(float(g[i]) for g in got)
-    target = float(line_cfg[key])
+    if line_cfg.get("align_on") == "lead":
+        if "lead_target" not in line_cfg:
+            return None, None
+        start, size = ("bx", "w") if axis_x else ("by", "h")
+        ahead = float(line_cfg.get("px_per_mm", 1.0)) * float(line_cfg.get("camera_direction", -1)) > 0
+        vals = []
+        for g in got:
+            sh = g[3] if len(g) > 3 else {}
+            if start not in sh or size not in sh:
+                return None, None
+            vals.append(sh[start] + sh[size] - 1 if ahead else sh[start])
+        target = float(line_cfg["lead_target"])
+    else:
+        i, key = (1, "center_x") if axis_x else (2, "center_y")
+        if key not in line_cfg:
+            return None, None
+        vals = [float(g[i]) for g in got]
+        target = float(line_cfg[key])
+    vals.sort()
     return vals[len(vals) // 2] - target, target
 
 
@@ -322,7 +340,7 @@ def parse(argv):
     ap.add_argument("--part", default="", help="부품 이름. 그 부품의 보정 파일과 집는 높이를 쓴다(기본은 부품 구분 없음)")
     ap.add_argument("words", nargs="+",
                     help="pick <자리|블럭|물건> place <자리> | pick-z | tag <자리> <라인|none> | ref <자리> [허용px|none]"
-                         " | roller [full|empty] | learn <종류> [장수] | sort")
+                         " | roller [full|empty] | learn <종류> [장수] | sort [loop]")
     return ap.parse_args(argv)
 
 
@@ -414,8 +432,10 @@ def cmd_sort(args, cfg):
     import arm_teleop
     import parts_table
     import part_shapes
+    if args.words == ["sort", "loop"]:
+        return cmd_sort_loop(args, cfg)
     if len(args.words) != 1:
-        print("쓰는 법: arm_cmd.py <팔> sort")
+        print("쓰는 법: arm_cmd.py <팔> sort [loop]")
         return 1
     got, many = read_shapes(args, cfg, 10, timeout=5.0)
     if got is None:
@@ -440,7 +460,249 @@ def cmd_sort(args, cfg):
             return 1
     print("종류 %s → %s에서 집어 %s에 놓는다" % (parts_table.name_with_look(table, kind), entry["pick"], entry["place"]))
     args.words = ["pick", entry["pick"], "place", entry["place"]]
+    args.item = part_item(kind, entry)
     return cmd_pick_place(args, cfg)
+
+
+# ---------- sort loop: 부품이 정렬 자리에 설 때마다 구별해서 옮긴다 ----------
+#
+#   python3 arm_cmd.py arm2 sort loop
+#
+# 처음 한 번만 y로 확인받고, 그다음부터는 라인이 부품을 세울(hold) 때마다 알아서 한다(2026-12-10 Lee). Ctrl+C로 끝낸다.
+#   - 패널: 그 종류의 집는 자세로 집어 놓을 자리(벨트 2의 poly_drop)에 놓는다. 셀이 성공한 작업을 벨트 2 순서 기록에 적는다.
+#   - 원기둥: 롤러가 비었으면 롤러에 올리고 팔을 치울 자리(PARK_SPOT)로 비킨다. 라인이 한 바퀴 다 돌 때까지 벨트를 돌린다.
+#     롤러가 찼고 검사가 남았으면 line/reverse를 보내 라인이 벨트를 뒤로 돌려 검사를 마치게 한다.
+#     검사가 끝났으면 롤러 원기둥을 바구니(CYL_BASKET)로 옮긴 뒤 기다리던 원기둥을 올린다.
+#   - 부품이 서 있지 않을 때도, 롤러 검사가 끝났으면 롤러 원기둥을 바구니로 옮긴다.
+#   - 종류를 모르면 집지 않고 알린 뒤 그 부품이 치워지기를 기다린다. 작업이 실패하면 멈춘다(사람이 본다).
+PARK_SPOT = "park"              # 롤러에 올린 뒤 팔을 치울 자리(카메라가 롤러를 보게)
+CYL_BASKET = "basket_cyl"       # 검사를 마친 원기둥을 넣을 바구니 자리
+
+
+def part_item(kind, entry):
+    """작업에 실어 보낼 부품 정보(셀이 순서 기록에 적는다)."""
+    return {"kind": kind, "color": entry.get("color"), "look": entry.get("look"), "pick": entry.get("pick")}
+
+
+def hold_count(state_text):
+    """line/state 글에서 hold 중인 블럭 수. hold가 아니면 None. 팔 작업 대기 중이면 None."""
+    if not state_text or not state_text.startswith("hold") or "팔 작업 대기" in state_text:
+        return None
+    try:
+        return int(state_text.split()[1])
+    except (IndexError, ValueError):
+        return None
+
+
+def sort_action(kind, entry, occupied, insp, poses):
+    """구별한 부품 하나를 어떻게 할지. (할 일, 집는 자리, 놓는 자리, 말).
+    할 일: "pick"(집어서 놓기), "roller"(롤러에 올리고 팔 치우기), "reverse"(라인이 뒤로 돌려 검사를 마치게),
+    "empty"(롤러 원기둥을 바구니로 먼저), "wait"(사람을 기다림)."""
+    import cell_state
+    for spot in (entry["pick"], entry["place"]):
+        if spot not in poses:
+            return "wait", None, None, "%s의 자리 '%s'가 저장돼 있지 않다. 먼저 가르친다" % (kind, spot)
+    if entry["place"] != cell_state.ROLLER_SPOT:
+        return "pick", entry["pick"], entry["place"], ""
+    if not occupied:
+        return "roller", entry["pick"], cell_state.ROLLER_SPOT, ""
+    if not insp or not insp.get("active"):
+        # 검사가 끝났는지 모르면 롤러 원기둥을 옮기지 않는다
+        return "wait", None, None, ("롤러가 찼는데 라인의 검사 상태(line/inspect)를 모른다. 라인 설정의 roller_inspect를"
+                                    " 보거나, 롤러 원기둥을 손으로 치우고 arm_cmd.py <팔> roller empty로 고친다")
+    if not insp.get("done"):
+        return "reverse", None, None, ("롤러 검사가 남아(%.0f/%.0f mm) 벨트를 뒤로 돌려 마친다. 원기둥은 다시 온다"
+                                       % (insp.get("range_mm", 0.0), insp.get("need_mm", 0.0)))
+    if CYL_BASKET in poses:
+        return "empty", cell_state.ROLLER_SPOT, CYL_BASKET, "검사를 마친 롤러 원기둥을 바구니로 먼저 옮긴다"
+    return "wait", None, None, ("롤러가 찼고 바구니 자리(%s)가 없다. 롤러 원기둥을 손으로 치우고"
+                                " arm_cmd.py <팔> roller empty로 고친다" % CYL_BASKET)
+
+
+def idle_action(occupied, insp, poses):
+    """부품이 서 있지 않을 때 할 일. 롤러 검사가 끝났으면 롤러 원기둥을 바구니로 옮긴다. 할 일이 없으면 None."""
+    import cell_state
+    if occupied and insp and insp.get("active") and insp.get("done") and CYL_BASKET in poses:
+        return "empty", cell_state.ROLLER_SPOT, CYL_BASKET
+    return None
+
+
+class SortLoop:
+    """sort loop 한 바퀴씩(step). ROS·팔·파일은 넘겨받은 함수로만 만져 시험에서 바꿔 끼운다."""
+
+    def __init__(self, read_state, read_inspect, collect, classify, run_job, move, publish_reverse,
+                 load_poses, roller_occupied, arm_state, say=print, sleep=time.sleep, clock=time.monotonic):
+        self.read_state, self.read_inspect, self.collect, self.classify = read_state, read_inspect, collect, classify
+        self.run_job, self.move, self.publish_reverse = run_job, move, publish_reverse
+        self.load_poses, self.roller_occupied, self.arm_state = load_poses, roller_occupied, arm_state
+        self.say, self.sleep, self.clock = say, sleep, clock
+        self.skip_hold = None       # 이 hold 글이 바뀔 때까지 다시 보지 않는다(모름·사람 기다림)
+        self.done_jobs = 0
+
+    def wait_leave_hold(self, timeout=15.0):
+        """방금 집어 간 부품을 다시 보지 않게, 라인이 그 hold에서 나올 때까지 기다린다."""
+        end = self.clock() + timeout
+        while self.clock() < end:
+            n = hold_count(self.read_state())
+            if not n:
+                return
+            self.sleep(0.2)
+
+    def step(self):
+        """한 번 보고 할 일을 한다. 계속하면 True, 멈춰야 하면 False."""
+        st = self.arm_state()
+        if st in ("Hold", "Alarm", "NoReply", "Disconnected"):
+            self.say("팔이 %s라 멈춘다. 팔 칸에서 풀고 다시 시작한다" % st)
+            return False
+        if st != "Idle":
+            self.sleep(0.2)
+            return True
+        text = self.read_state()
+        n = hold_count(text)
+        poses = self.load_poses()
+        occupied = self.roller_occupied()
+        insp = self.read_inspect()
+        if not n:
+            self.skip_hold = None
+            act = idle_action(occupied, insp, poses)
+            if act:
+                self.say("롤러 원기둥 검사를 마쳤다. 바구니(%s)로 옮긴다" % act[2])
+                if self.run_job(act[1], act[2], {"kind": "cylinder"}) != 0:
+                    self.say("롤러 원기둥을 바구니로 옮기지 못해 멈춘다")
+                    return False
+                self.done_jobs += 1
+            else:
+                self.sleep(0.2)
+            return True
+        if text == self.skip_hold:
+            self.sleep(0.3)
+            return True
+        kind, entry, why = self.classify(self.collect())
+        if kind is None:
+            self.say("집지 않는다: %s. 부품을 치우면 다음으로 간다" % why)
+            self.skip_hold = text
+            return True
+        act, pick, place, note = sort_action(kind, entry, occupied, insp, poses)
+        if note:
+            self.say(note)
+        if act == "wait":
+            self.skip_hold = text
+            return True
+        if act == "reverse":
+            self.publish_reverse()
+            self.wait_leave_hold(timeout=5.0)
+            return True
+        if act == "empty":
+            if self.run_job(pick, place, {"kind": "cylinder"}) != 0:
+                self.say("롤러 원기둥을 바구니로 옮기지 못해 멈춘다")
+                return False
+            self.done_jobs += 1
+            return True                 # 다음 step에서 기다리던 원기둥을 롤러에 올린다
+        self.say("%s → %s에서 집어 %s에 놓는다" % (kind, pick, place))
+        if self.run_job(pick, place, part_item(kind, entry)) != 0:
+            self.say("%s 작업이 실패해 멈춘다. 팔과 부품을 보고 다시 시작한다" % kind)
+            return False
+        self.done_jobs += 1
+        if act == "roller":
+            if PARK_SPOT in poses:
+                if self.move(PARK_SPOT) != 0:
+                    self.say("팔을 %s로 치우지 못해 멈춘다" % PARK_SPOT)
+                    return False
+            else:
+                self.say("주의: 팔을 치울 자리(%s)가 없어 팔이 롤러 위에 남는다. 검사 사진이 가려진다" % PARK_SPOT)
+        self.wait_leave_hold()
+        return True
+
+
+def cmd_sort_loop(args, cfg):
+    """sort loop: 처음 한 번만 확인받고, 라인이 부품을 세울 때마다 구별해서 옮긴다. Ctrl+C로 끝낸다."""
+    import json as _json
+    import arm_teleop
+    import cell_state
+    import devices
+    import parts_table
+    import part_shapes
+    from arm_ros import open_ros_arms
+    from std_msgs.msg import Bool, String
+    if not sys.stdin.isatty():
+        print("터미널이 아니라서 시작하지 않는다. 처음 한 번은 사람이 y로 확인해야 한다")
+        return 1
+    line_name, line = devices.line_for_controller(cfg["arms"][args.arm].get("controller"))
+    if line is None:
+        print("%s의 컨트롤러를 쓰는 라인이 없다" % args.arm)
+        return 1
+    ns = (line.get("namespace") or "").strip("/")
+    topic = (lambda t: "/%s/%s" % (ns, t)) if ns else (lambda t: "/" + t)
+    table = parts_table.load()
+    poses = arm_teleop.load_poses().get(args.arm, {})
+    if not table.get("parts"):
+        print("가르친 종류가 없다(arm_cmd.py <팔> learn <종류>)")
+        return 1
+    link, arms = open_ros_arms(cfg, only=args.arm, signals=False)
+    try:
+        arm = arms[args.arm]
+        if not arm_teleop.wait_for_node(arm):
+            print("컨트롤러 노드가 없다. cell.sh로 띄웠는지 본다")
+            return 1
+        latest = {"state": None, "inspect": None}
+        link.node.create_subscription(String, topic("line/state"), lambda m: latest.__setitem__("state", m.data), 10)
+        link.node.create_subscription(String, topic("line/inspect"),
+                                      lambda m: latest.__setitem__("inspect", _json.loads(m.data)), 10)
+        reverse_pub = link.node.create_publisher(Bool, topic("line/reverse"), 10)
+        reader = ShapeReader(link, ns)
+
+        def collect():
+            reader.q.clear()
+            reader.lines = 0
+            got, _many = reader.collect(10, 5.0)
+            return got
+
+        def classify(got):
+            if not reader.lines:
+                return None, None, CAMERA_SILENT
+            if len(got) < 5:
+                return None, None, "부품 하나를 %d장밖에 못 봤다(둘 이상이 보이거나 팔이 가림)" % len(got)
+            tab = parts_table.load()
+            name = majority([g[0] for g in got])
+            shape = {k: m for k, (m, _sd) in part_shapes.summarize([g[3] for g in got]).items()}
+            kind, why, ranked = parts_table.classify(tab, name, shape)
+            print("구별: 카메라 이름 %s, 가까운 종류 %s" % (name, ", ".join("%s %.1f" % (k, d) for d, k in ranked[:3]) or "-"))
+            return kind, (tab["parts"].get(kind) if kind else None), why
+
+        def run_job(pick, place, item):
+            return run_pick_place(args, cfg, link, arm, pick, place, confirm=False, item=item)
+
+        def move(name):
+            done = wait_done_or_stop(arm, arm.send({"op": "move", "name": name}), DONE_WAIT_SEC)
+            return 0 if isinstance(done, dict) and done.get("ok") else 1
+
+        def arm_state():
+            st = arm.status()
+            return st["state"] if st else "NoReply"
+
+        print("부품 표: " + ", ".join("%s(%s)" % (k, e.get("look") or e.get("color") or "-")
+                                    for k, e in sorted(table["parts"].items())))
+        print(cell_state.describe(cell_state.load()))
+        for spot, why in ((PARK_SPOT, "롤러에 올린 뒤 팔을 치울 자리"), (CYL_BASKET, "검사를 마친 원기둥을 넣을 바구니")):
+            print("%s %s: %s" % ("있음" if spot in poses else "없음", spot, why))
+        print("라인(%s)을 자동(a)으로 켜 두면, 부품이 설 때마다 구별해서 옮긴다. Ctrl+C로 끝낸다" % line_name)
+        if input("시작할까? y를 누르면 그다음부터는 묻지 않고 팔이 움직인다 [y/N] ").strip().lower() != "y":
+            print("취소")
+            return 1
+        loop = SortLoop(lambda: latest["state"], lambda: latest["inspect"], collect, classify, run_job, move,
+                        lambda: reverse_pub.publish(Bool(data=True)),
+                        lambda: arm_teleop.load_poses().get(args.arm, {}),
+                        lambda: cell_state.load()["roller_occupied"], arm_state)
+        try:
+            while loop.step():
+                pass
+        except KeyboardInterrupt:
+            print("\nsort loop를 끝낸다(옮긴 작업 %d개)" % loop.done_jobs)
+            return 0
+        print("sort loop가 멈췄다(옮긴 작업 %d개)" % loop.done_jobs)
+        return 1
+    finally:
+        link.close()
 
 
 def cmd_roller(args, cfg):
@@ -528,23 +790,18 @@ def cmd_pick_z(args, cfg):
 
 
 def cmd_pick_place(args, cfg):
-    import arm_calib
     import arm_teleop
-    import devices
-    import mirobot
-    from arm_ros import RosBlocks, open_ros_arms
+    from arm_ros import open_ros_arms
     if len(args.words) != 4 or args.words[2] != "place":
         print("쓰는 법: arm_cmd.py <팔> pick <자리|블럭|물건> place <자리>")
         return 1
     target, place = args.words[1], args.words[3]
-    poses = arm_teleop.load_poses().get(args.arm, {})
-    if place not in poses:
+    if place not in arm_teleop.load_poses().get(args.arm, {}):
         print("놓을 자리 '%s'가 %s에 없다" % (place, args.arm))
         return 1
     if not sys.stdin.isatty():
         print("터미널이 아니라서 보내지 않는다. 사람이 y로 확인해야 한다")
         return 1
-    line_name, line = devices.line_for_controller(cfg["arms"][args.arm].get("controller"))
     # rclpy의 Ctrl+C 처리기를 깔지 않는다. 깔면 Ctrl+C에 ROS가 닫혀 stop을 보낼 수 없다.
     link, arms = open_ros_arms(cfg, only=args.arm, signals=False)
     try:
@@ -552,84 +809,103 @@ def cmd_pick_place(args, cfg):
         if not arm_teleop.wait_for_node(arm):
             print("컨트롤러 노드가 없다. cell.sh로 띄웠는지 본다")
             return 1
-        blocks, block_name, calib, pick_z = None, "", None, None
-        if target in BLOCK_WORDS:
-            if line is None:
-                print("%s의 컨트롤러를 쓰는 라인이 없다" % args.arm)
-                return 1
-            calib = arm_calib.load(arm_calib.calib_path(args.arm, line["camera"], args.part))
-            pick_z = resolve_pick_z(mirobot.arm_setting(cfg, args.arm, "pick_z_mm"), args.part)
-            rb = RosBlocks(link, line.get("namespace", ""))
-            end = time.monotonic() + STABLE_WAIT_SEC
-            while True:
-                rb.poll()
-                got = rb.stable()
-                if not isinstance(got, str) or time.monotonic() >= end:
-                    break
-                time.sleep(0.05)
-            if isinstance(got, str):
-                print("블럭이 흔들리거나 여러 개다: %s" % got)
-                return 1
-            blocks, block_name = [got], got[0]
-        ref = poses.get(target, {}).get("camera_ref") if target not in BLOCK_WORDS else None
-        if ref:
-            # 저장한 자리로 집는다. 부품이 그 자세를 저장할 때와 같은 자리에 있는지 카메라로 본다.
-            try:
-                ref_line = devices.line(ref["line"])
-            except Exception as e:
-                print("카메라 기준의 라인을 찾지 못했다: %s" % e)
-                return 1
-            rb = RosBlocks(link, ref_line.get("namespace", ""))
-            seen = wait_stable(rb)
-            offset, msgs = plan_ref_offset(ref, seen, line_params(ref["line"]),
-                                           mirobot.arm_setting(cfg, args.arm, "belt_dir_arm"),
-                                           mirobot.arm_setting(cfg, args.arm, "camera_mirror", True))
-            for m in msgs:
-                print(m)
-        notes = []
-        try:
-            pick = pick_spec(target, poses, blocks, calib, pick_z, line_name, notes)
-        except ValueError as e:
-            print(e)
-            return 1
-        for note in notes:
-            print(note)
-        if args.part and "name" not in pick:
-            pick["part"] = args.part
-        if ref and offset and (abs(offset["x"]) >= 0.05 or abs(offset["y"]) >= 0.05):
-            pick["offset"] = offset
-        cmd = {"op": "pick_place", "pick": pick, "place": {"name": place}}
-        import cell_state
-        occupied = cell_state.load()["roller_occupied"]
-        why, after = cell_state.roller_rule(cmd, occupied)
-        if why:
-            print(why)
-            return 1
-        print(describe(cmd, args.arm, block_name, poses))
-        if after is not None:
-            print("롤러 위 원기둥: %s → 성공하면 %s" % ("있음" if occupied else "없음", "있음" if after else "없음"))
-        if input("보낼까? y를 누르면 팔이 움직인다 [y/N] ").strip().lower() != "y":
-            print("취소")
-            return 1
-        if blocks is not None:
-            # 확인을 받는 동안 블럭이 움직였을 수 있다. 다시 보고 같은 자리일 때만 보낸다.
-            rb.poll()
-            why = recheck_block(rb.stable(), blocks[0])
-            if why is not None:
-                print(why)
-                return 1
-        if ref and not isinstance(seen, str):
-            # 막지 않고 알리기만 한다. 옮겨 잡기는 확인할 때 값 그대로 보낸다.
-            rb.poll()
-            again = rb.stable()
-            if isinstance(again, str):
-                print("주의: 확인한 뒤 부품을 다시 보지 못했다(%s). 그대로 보낸다" % again)
-            elif math.hypot(again[1] - seen[1], again[2] - seen[2]) > MOVED_PX:
-                print("주의: 확인한 뒤 부품이 (%d, %d) → (%d, %d)로 움직였다. 확인할 때 값으로 그대로 보낸다"
-                      % (seen[1], seen[2], again[1], again[2]))
-        done = wait_done_or_stop(arm, arm.send(cmd), DONE_WAIT_SEC)
+        return run_pick_place(args, cfg, link, arm, target, place, item=getattr(args, "item", None))
     finally:
         link.close()
+
+
+def run_pick_place(args, cfg, link, arm, target, place, confirm=True, item=None):
+    """열린 ROS 연결(link, arm)로 집어서 놓기 하나를 한다. confirm이면 확인 화면에서 y를 받고, 아니면 바로 보낸다
+    (sort loop가 처음 한 번만 확인받고 부른다). item(종류·색·생김새)은 작업에 실어 보내 셀이 순서 기록에 적는다.
+    성공 0, 아니면 1."""
+    import arm_calib
+    import arm_teleop
+    import devices
+    import mirobot
+    from arm_ros import RosBlocks
+    poses = arm_teleop.load_poses().get(args.arm, {})
+    if place not in poses:
+        print("놓을 자리 '%s'가 %s에 없다" % (place, args.arm))
+        return 1
+    line_name, line = devices.line_for_controller(cfg["arms"][args.arm].get("controller"))
+    blocks, block_name, calib, pick_z = None, "", None, None
+    if target in BLOCK_WORDS:
+        if line is None:
+            print("%s의 컨트롤러를 쓰는 라인이 없다" % args.arm)
+            return 1
+        calib = arm_calib.load(arm_calib.calib_path(args.arm, line["camera"], args.part))
+        pick_z = resolve_pick_z(mirobot.arm_setting(cfg, args.arm, "pick_z_mm"), args.part)
+        rb = RosBlocks(link, line.get("namespace", ""))
+        end = time.monotonic() + STABLE_WAIT_SEC
+        while True:
+            rb.poll()
+            got = rb.stable()
+            if not isinstance(got, str) or time.monotonic() >= end:
+                break
+            time.sleep(0.05)
+        if isinstance(got, str):
+            print("블럭이 흔들리거나 여러 개다: %s" % got)
+            return 1
+        blocks, block_name = [got], got[0]
+    ref = poses.get(target, {}).get("camera_ref") if target not in BLOCK_WORDS else None
+    if ref:
+        # 저장한 자리로 집는다. 부품이 그 자세를 저장할 때와 같은 자리에 있는지 카메라로 본다.
+        try:
+            ref_line = devices.line(ref["line"])
+        except Exception as e:
+            print("카메라 기준의 라인을 찾지 못했다: %s" % e)
+            return 1
+        rb = RosBlocks(link, ref_line.get("namespace", ""))
+        seen = wait_stable(rb)
+        offset, msgs = plan_ref_offset(ref, seen, line_params(ref["line"]),
+                                       mirobot.arm_setting(cfg, args.arm, "belt_dir_arm"),
+                                       mirobot.arm_setting(cfg, args.arm, "camera_mirror", True))
+        for m in msgs:
+            print(m)
+    notes = []
+    try:
+        pick = pick_spec(target, poses, blocks, calib, pick_z, line_name, notes)
+    except ValueError as e:
+        print(e)
+        return 1
+    for note in notes:
+        print(note)
+    if args.part and "name" not in pick:
+        pick["part"] = args.part
+    if ref and offset and (abs(offset["x"]) >= 0.05 or abs(offset["y"]) >= 0.05):
+        pick["offset"] = offset
+    cmd = {"op": "pick_place", "pick": pick, "place": {"name": place}}
+    if item:
+        cmd["item"] = dict(item)
+    import cell_state
+    occupied = cell_state.load()["roller_occupied"]
+    why, after = cell_state.roller_rule(cmd, occupied)
+    if why:
+        print(why)
+        return 1
+    print(describe(cmd, args.arm, block_name, poses))
+    if after is not None:
+        print("롤러 위 원기둥: %s → 성공하면 %s" % ("있음" if occupied else "없음", "있음" if after else "없음"))
+    if confirm and input("보낼까? y를 누르면 팔이 움직인다 [y/N] ").strip().lower() != "y":
+        print("취소")
+        return 1
+    if blocks is not None:
+        # 확인을 받는 동안 블럭이 움직였을 수 있다. 다시 보고 같은 자리일 때만 보낸다.
+        rb.poll()
+        why = recheck_block(rb.stable(), blocks[0])
+        if why is not None:
+            print(why)
+            return 1
+    if ref and not isinstance(seen, str):
+        # 막지 않고 알리기만 한다. 옮겨 잡기는 확인할 때 값 그대로 보낸다.
+        rb.poll()
+        again = rb.stable()
+        if isinstance(again, str):
+            print("주의: 확인한 뒤 부품을 다시 보지 못했다(%s). 그대로 보낸다" % again)
+        elif math.hypot(again[1] - seen[1], again[2] - seen[2]) > MOVED_PX:
+            print("주의: 확인한 뒤 부품이 (%d, %d) → (%d, %d)로 움직였다. 확인할 때 값으로 그대로 보낸다"
+                  % (seen[1], seen[2], again[1], again[2]))
+    done = wait_done_or_stop(arm, arm.send(cmd), DONE_WAIT_SEC)
     if done is STOP_SENT:
         return 1
     if done is None:

@@ -618,14 +618,33 @@ class CellController:
         except cell_jobs.JobRejected as exc:
             return str(exc)
         roller_after = None
+        queue_line = place_name = None
         if op == "pick_place":
             # 롤러 위 원기둥 상태와 맞지 않는 작업(이미 있는데 놓기, 없는데 집기)은 받지 않는다
             why, roller_after = cell_state.roller_rule(cmd, cell_state.load(self.state_path)["roller_occupied"])
             if why:
                 return why
+            # 다른 라인 벨트 위 자리에 놓으면 성공했을 때 그 라인 순서 기록에 적는다(cell_state.queues)
+            place = cmd.get("place")
+            if isinstance(place, dict) and place.get("name"):
+                place_name = place["name"]
+                belt = (poses.get(place_name) or {}).get("belt")
+                if belt and belt != self.line:
+                    queue_line = belt
         self._job = {"id": cmd.get("id"), "op": op, "steps": steps, "i": 0, "cur": None, "stop": False,
-                     "roller_after": roller_after}
+                     "roller_after": roller_after, "queue_line": queue_line,
+                     "item": self._item(cmd, place_name) if queue_line else None}
         return None
+
+    @staticmethod
+    def _item(cmd, place_name):
+        """순서 기록에 적을 한 줄. 작업에 실어 온 item(종류·색·생김새)에 집은·놓은 자리 이름을 붙인다."""
+        item = dict(cmd.get("item") or {}) if isinstance(cmd.get("item"), dict) else {}
+        pick = cmd.get("pick")
+        if isinstance(pick, dict) and pick.get("name"):
+            item.setdefault("pick", pick["name"])
+        item["place"] = place_name
+        return item
 
     @staticmethod
     def _uses_coords(cmd):
@@ -662,6 +681,11 @@ class CellController:
             else:
                 reason = (reason or "작업 실패") + (". 롤러 위 원기둥 상태(roller_occupied)는 그대로 두었다."
                                                    " 원기둥이 어디 있는지 보고 arm_cmd.py <팔> roller full|empty로 고친다")
+        if ok and job.get("queue_line"):
+            try:
+                cell_state.queue_push(job["queue_line"], job.get("item"), "작업 %s" % job["id"], self.state_path)
+            except OSError as exc:
+                reason = (reason + " " if reason else "") + "%s 순서 기록을 쓰지 못했다: %s" % (job["queue_line"], exc)
         self._done.append({"id": job["id"], "op": job["op"], "ok": ok, "reason": reason})
         if ok:
             # 성공이면 보낸 팔 이동이 모두 닿았다. 바로 놓는다.

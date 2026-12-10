@@ -291,6 +291,13 @@ class SortCommandTest(unittest.TestCase):
         off = [("BLUE", 198, 172, dict(self.SHAPE)) for _ in range(15)]     # 손으로 놓아 정렬 자리 위
         self.assertEqual(self.run_learn(off), (1, False))
 
+    def test_stop_gap_lead(self):
+        line = {"axis": "y", "px_per_mm": -1.28, "camera_direction": 1, "align_on": "lead", "lead_target": 155.0}
+        got = [("RED", 198, 195, {"by": 156.0, "h": 80.0}), ("RED", 198, 195, {"by": 155.0, "h": 80.0}),
+               ("RED", 198, 195, {"by": 155.0, "h": 80.0})]
+        self.assertEqual(arm_cmd.stop_gap(got, line), (0.0, 155.0))      # 가운데(195)가 아니라 앞 끝(155)을 본다
+        self.assertEqual(arm_cmd.stop_gap([("RED", 198, 195, {})], line), (None, None))
+
     def test_stop_gap(self):
         got = [("RED", 120, v, {}) for v in (190, 191, 199)]
         self.assertEqual(arm_cmd.stop_gap(got, {"axis": "y", "center_y": 193.0}), (-2.0, 193.0))
@@ -318,6 +325,113 @@ class SortCommandTest(unittest.TestCase):
     def test_majority(self):
         self.assertEqual(arm_cmd.majority(["BLUE", "BLUE", "OBJ"]), "BLUE")
         self.assertIsNone(arm_cmd.majority([]))
+
+
+
+class SortLoopTest(unittest.TestCase):
+    """sort loop: 처음 한 번만 확인받고, 부품이 설 때마다 구별해서 옮긴다. 원기둥은 롤러 검사와 맞물린다."""
+    POSES = {"pick_4_tank": {}, "poly_drop": {"belt": "line2"}, "pick_cyl": {}, "roller": {}, "park": {}}
+    TANK = {"color": "RED", "look": "빨강 H 모양", "pick": "pick_4_tank", "place": "poly_drop"}
+    CYL = {"color": "BLUE", "look": "파랑 원기둥", "pick": "pick_cyl", "place": "roller"}
+
+    def test_hold_count(self):
+        self.assertEqual(arm_cmd.hold_count("hold 1"), 1)
+        self.assertEqual(arm_cmd.hold_count("hold 0 검사 40/123 mm"), 0)
+        self.assertIsNone(arm_cmd.hold_count("hold 1 (팔 작업 대기)"))
+        self.assertIsNone(arm_cmd.hold_count("feed 검사 40/123 mm"))
+        self.assertIsNone(arm_cmd.hold_count(None))
+
+    def test_sort_action(self):
+        busy = {"active": True, "done": False, "range_mm": 40.0, "need_mm": 123.1}
+        done = {"active": True, "done": True, "range_mm": 124.0, "need_mm": 123.1}
+        act = arm_cmd.sort_action
+        self.assertEqual(act("4_tank", self.TANK, True, busy, self.POSES)[:3], ("pick", "pick_4_tank", "poly_drop"))
+        self.assertEqual(act("cyl", self.CYL, False, None, self.POSES)[:3], ("roller", "pick_cyl", "roller"))
+        self.assertEqual(act("cyl", self.CYL, True, busy, self.POSES)[0], "reverse")       # 롤러 검사가 남음
+        self.assertEqual(act("cyl", self.CYL, True, done, self.POSES)[0], "wait")          # 바구니 자리가 없음
+        with_basket = dict(self.POSES, basket_cyl={})
+        self.assertEqual(act("cyl", self.CYL, True, done, with_basket)[:3], ("empty", "roller", "basket_cyl"))
+        self.assertEqual(act("4_tank", self.TANK, False, None, {"poly_drop": {}})[0], "wait")   # 집는 자세 없음
+        self.assertEqual(act("cyl", self.CYL, True, None, with_basket)[0], "wait")      # 검사 상태를 모르면 옮기지 않는다
+        self.assertEqual(act("cyl", self.CYL, True, {"active": False}, with_basket)[0], "wait")
+        self.assertIsNone(arm_cmd.idle_action(True, busy, with_basket))
+        self.assertEqual(arm_cmd.idle_action(True, done, with_basket)[2], "basket_cyl")
+        self.assertIsNone(arm_cmd.idle_action(True, done, self.POSES))
+
+    def make(self, states, kinds, occupied=False, insp=None, poses=None, results=None):
+        """states: line/state 글을 차례로 낸다(끝나면 마지막 값). kinds: 구별 결과를 차례로 낸다."""
+        log = {"jobs": [], "moves": [], "reverse": 0, "said": []}
+        st = list(states)
+        ks = list(kinds)
+        res = list(results or [])
+        roller = {"occ": occupied}
+
+        def read_state():
+            return st.pop(0) if len(st) > 1 else st[0]
+
+        def classify(_got):
+            kind = ks.pop(0) if ks else None
+            entry = {"4_tank": self.TANK, "cyl": self.CYL}.get(kind)
+            return kind, entry, "" if kind else "어느 종류와도 멀다"
+
+        def run_job(pick, place, item):
+            log["jobs"].append((pick, place, item.get("kind")))
+            if place == "roller":
+                roller["occ"] = True
+            if pick == "roller":
+                roller["occ"] = False
+            return res.pop(0) if res else 0
+
+        def move(name):
+            log["moves"].append(name)
+            return 0
+
+        def reverse():
+            log["reverse"] += 1
+
+        loop = arm_cmd.SortLoop(read_state, lambda: insp, lambda: [], classify, run_job, move, reverse,
+                                lambda: poses or self.POSES, lambda: roller["occ"], lambda: "Idle",
+                                say=log["said"].append, sleep=lambda s: None, clock=iter(range(10**6)).__next__)
+        return loop, log
+
+    def test_panel_then_cylinder(self):
+        loop, log = self.make(["hold 1", "feed", "hold 1", "feed"], ["4_tank", "cyl"])
+        self.assertTrue(loop.step())                    # 패널: 벨트 2로
+        self.assertEqual(log["jobs"][-1], ("pick_4_tank", "poly_drop", "4_tank"))
+        self.assertTrue(loop.step())                    # 원기둥: 롤러로 올리고 팔을 park로 치운다
+        self.assertEqual(log["jobs"][-1], ("pick_cyl", "roller", "cyl"))
+        self.assertEqual(log["moves"], ["park"])
+        self.assertEqual(loop.done_jobs, 2)
+
+    def test_full_roller_reverses(self):
+        insp = {"active": True, "done": False, "range_mm": 40.0, "need_mm": 123.1}
+        loop, log = self.make(["hold 1", "reverse"], ["cyl"], occupied=True, insp=insp)
+        self.assertTrue(loop.step())
+        self.assertEqual(log["reverse"], 1)             # 라인이 뒤로 돌려 검사를 마친다
+        self.assertEqual(log["jobs"], [])
+
+    def test_done_inspection_empties_roller_first(self):
+        insp = {"active": True, "done": True, "range_mm": 124.0, "need_mm": 123.1}
+        poses = dict(self.POSES, basket_cyl={})
+        loop, log = self.make(["hold 1"], ["cyl", "cyl"], occupied=True, insp=insp, poses=poses)
+        self.assertTrue(loop.step())
+        self.assertEqual(log["jobs"], [("roller", "basket_cyl", "cylinder")])
+        self.assertTrue(loop.step())                    # 롤러가 비었으니 기다리던 원기둥을 올린다
+        self.assertEqual(log["jobs"][-1], ("pick_cyl", "roller", "cyl"))
+
+    def test_idle_empties_finished_roller(self):
+        insp = {"active": True, "done": True, "range_mm": 124.0, "need_mm": 123.1}
+        loop, log = self.make(["feed"], [], occupied=True, insp=insp, poses=dict(self.POSES, basket_cyl={}))
+        self.assertTrue(loop.step())
+        self.assertEqual(log["jobs"], [("roller", "basket_cyl", "cylinder")])
+
+    def test_unknown_waits_for_change_and_failure_stops(self):
+        loop, log = self.make(["hold 1"], [None])
+        self.assertTrue(loop.step())
+        self.assertTrue(loop.step())                    # 같은 hold는 다시 구별하지 않는다
+        self.assertEqual(len([m for m in log["said"] if "집지 않는다" in m]), 1)
+        loop, log = self.make(["hold 1"], ["4_tank"], results=[1])
+        self.assertFalse(loop.step())                   # 작업이 실패하면 멈춘다
 
 
 if __name__ == "__main__":
