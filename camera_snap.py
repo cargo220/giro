@@ -11,6 +11,8 @@
 #   python3 camera_snap.py --camera cam2 --frames 20
 #   python3 camera_snap.py --detect color --label yellow   # 색으로 찾기. 부품 색 실측에 쓴다
 #   python3 camera_snap.py --detect color --set GAIN_DB=22 --label yellow-g22   # 이번만 값을 바꿔 찍는다
+#   python3 camera_snap.py --camera cam2 --grid --label cam2-empty   # 카메라 좌표 격자를 그려 찾는 영역을 정할 때
+#   python3 camera_snap.py --camera cam2 --grid --set "OBJ_ROI=(60,40,200,160)"   # 정한 영역을 이번만 넣어 확인
 #
 # 종류마다 찍어 보며 볼 것(부품 구별 계획 1단계, docs/superpowers/plans/2026-12-10-parts-sort.md):
 #   - 모든 장에서 덩어리가 하나인지(구멍·곡면 반사로 갈라지지 않는지)
@@ -86,6 +88,24 @@ print("IMGEND")
 TAILS = {"obj": TAIL_OBJ, "color": TAIL_COLOR}
 
 
+def draw_grid(img, scale=2, step=20, label_every=40):
+    """카메라 좌표(화면을 scale배로 키우기 전 픽셀)로 step마다 격자선을, label_every마다 숫자를 그린다.
+    찾는 영역(OBJ_ROI = x, y, 너비, 높이)을 화면에서 읽어 정할 때 쓴다."""
+    import cv2
+    h, w = img.shape[:2]
+    for x in range(0, w // scale, step):
+        major = x % label_every == 0
+        cv2.line(img, (x * scale, 0), (x * scale, h - 1), (170, 170, 170) if major else (90, 90, 90), 1)
+        if major:
+            cv2.putText(img, str(x), (x * scale + 2, 12), cv2.FONT_HERSHEY_SIMPLEX, 0.4, (0, 255, 255), 1)
+    for y in range(0, h // scale, step):
+        major = y % label_every == 0
+        cv2.line(img, (0, y * scale), (w - 1, y * scale), (170, 170, 170) if major else (90, 90, 90), 1)
+        if major and y:
+            cv2.putText(img, str(y), (2, y * scale - 3), cv2.FONT_HERSHEY_SIMPLEX, 0.4, (0, 255, 255), 1)
+    return img
+
+
 def parse_sets(items):
     """--set 이름=값 목록을 {이름: 값}으로. 값은 파이썬 글로 읽는다(22.0, True, (95, 152, 182, 83))."""
     import ast
@@ -141,6 +161,7 @@ def main():
     ap.add_argument("--set", action="append", default=[], metavar="이름=값",
                     help="이번만 바꿀 스크립트 상수(여러 번). 예: --set GAIN_DB=22 --set CHROMA_GAP=15")
     ap.add_argument("--out", default="", help="저장할 PNG 경로. 비우면 captures/snap-<시각>[-이름].png")
+    ap.add_argument("--grid", action="store_true", help="카메라 좌표 격자(20 px마다, 숫자는 40 px마다)를 그린다")
     args = ap.parse_args()
     if not 1 <= args.frames <= 100:
         print("--frames는 1~100이다")
@@ -239,6 +260,8 @@ def main():
     jpg = base64.b64decode("".join(chunks))
     img = cv2.imdecode(np.frombuffer(jpg, np.uint8), cv2.IMREAD_COLOR)
     img = cv2.resize(img, None, fx=2, fy=2, interpolation=cv2.INTER_NEAREST)
+    if args.grid:
+        draw_grid(img)
     out = Path(args.out) if args.out else ROOT / "captures" / ("snap-%s%s.png" % (
         time.strftime("%Y%m%d-%H%M%S"), "-" + args.label if args.label else ""))
     out.parent.mkdir(parents=True, exist_ok=True)

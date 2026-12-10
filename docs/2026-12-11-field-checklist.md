@@ -1,5 +1,19 @@
 # 2026-12-11 현장 할 일
 
+## 다음 현장 순서 (요약, 2026-12-11)
+
+시연은 2026-12-16(수). 현장 시간이 짧으니 cam1을 쓰는 일과 cam2를 쓰는 일을 겹쳐서 한다. 자세한 방법은 괄호 안 절.
+
+1. **띄우기와 상태 맞추기**(5분): `./cell.sh lines:=line1,line2 detect:=color inspect:=true`. 런치 로그에 line1 "다 보일 때까지 다가가 가운데를 세움", line2 "카메라 쪽 D+", 검사 사진 도구가 보이는지. 롤러가 비었으면 `python3 arm_cmd.py arm2 roller empty`.
+2. **가운데 서기 확인**(5분): H 하나를 `a`로 세워 한 번에 서는지, `pick pick_4_tank place poly_drop`이 되는지(3-1절). 이상하면 `config/line.yaml`의 `align_on: "center"`, `approach_px: 40`.
+3. **자리 가르치기**(15분): `park`, `basket_cyl`(3-2절). 원기둥을 세워 `ref pick_cyl`(2절 6번).
+4. **남은 모양**(모양당 10~15분): U는 `pick_4_tank`로 되는지 보고 같이 쓰기, 부메랑은 새 자세와 `ref`. 둘 다 `learn`·`look`(3-1절).
+5. **이어서 옮기기와 롤러 검사**(3-2절): `python3 arm_cmd.py arm2 sort loop`. 원기둥이 롤러 → park → 벨트가 돎(`검사 n/123 mm`) → 바구니. 검사 중 원기둥이 또 오면 뒤로 돎. 볼 것: 돌며 찍은 사진(`dataset/inspect/`)이 흐리지 않은지, 벨트 113.1 mm에 정말 한 바퀴인지(원기둥에 표시).
+6. **원기둥 불량 사진**: 5번을 정상품 여러 개와 NG_M1으로 돌리면 롤러 사진이 쌓인다.
+7. **cam2**(셀을 닫고, 3-3절): 찾는 영역 잡기(`camera_snap.py --camera cam2 --grid`) → `config/camera.json`에 적기 → 셀을 띄워 `calibrate_belt.py --line line2`.
+8. **패널 불량 사진**(cam2): 종류마다 정상품, NG 패널 4개(카메라 작업 쪽 순서표 `docs/2026-12-10-vision-photos.md`).
+9. **arm1 자리**(7번 뒤): 벨트 2에 선 패널을 모양별로 집는 자세와 `ref`, 색별 바구니 4개.
+
 아래 팔(arm2, 컨트롤러 ctrl2)과 아래 카메라(cam1)로 한다. 순서대로 하면 된다. 1~4는 같은 카메라·컨트롤러 포트를 쓰니 한 번에 하나만 띄운다(`arm.sh`, `cell.sh`, 사진 도구).
 
 ## 0. 시작 전 점검
@@ -166,6 +180,38 @@
    - 검사가 끝나면 롤러 원기둥이 `basket_cyl`로 간다.
    - 패널은 벨트 2로 가고 순서 기록에 남는다(`python3 cell_state.py`).
 6. Ctrl+C로 끝낸다. 작업이 실패하면 sort loop가 스스로 멈춘다.
+
+## 3-3. cam2 찾는 영역 잡기
+
+cam2(벨트 2 위 카메라)는 높이와 보는 방향이 cam1과 달라서, 찾는 영역(`OBJ_ROI`)을 따로 정한다. 지금은 cam1 값(95, 152, 182, 83)이 그대로 들어가 있다. 셀을 닫고 한다(카메라 포트 하나).
+
+1. 빈 벨트 2를 격자와 함께 찍는다. 화면은 `captures/snap-<시각>-cam2-empty.png`에 남는다. 격자 숫자는 카메라 좌표다(화면은 2배로 키워 그렸다).
+   ```
+   python3 camera_snap.py --camera cam2 --detect color --grid --label cam2-empty
+   ```
+2. 화면에서 영역을 (x, y, 너비, 높이)로 읽는다. 사진 경로를 알려 주면 같이 본다.
+   - 벨트 2 폭 안쪽만 넣는다. 벨트 가장자리, 레일, 밝게 반사되는 것, 팔이 쉬는 자리는 뺀다.
+   - 벨트 방향으로는, 검사 자리에 선 부품(세로 최대 약 80 px)이 다 들어오고 앞뒤로 여유가 있게 잡는다.
+3. 정한 영역을 이번만 넣어 확인한다.
+   - 빈 벨트: 덩어리 0개여야 한다.
+     ```
+     python3 camera_snap.py --camera cam2 --detect color --grid --set "OBJ_ROI=(x,y,w,h)" --label cam2-roi-empty
+     ```
+   - 검사 자리에 부품 하나: 10장 모두 덩어리 1개, 테두리가 영역 끝에 잘리지 않아야 한다(색 네 가지로 한 번씩).
+     ```
+     python3 camera_snap.py --camera cam2 --detect color --grid --set "OBJ_ROI=(x,y,w,h)" --label cam2-roi-red
+     ```
+4. `config/camera.json`에 적는다. 두 찾기 스크립트 모두 적는다.
+   ```
+   "camera-obj.py":   { …, "cam2": {"OBJ_ROI": [x, y, w, h]} },
+   "camera-color.py": { …, "cam2": {"OBJ_ROI": [x, y, w, h]} },
+   ```
+   `python3 camera_params.py cam2 camera-color.py`로 들어갈 값을 확인한다.
+5. 벨트 2 값을 잰다(셀을 띄우고). 축·px/mm·방향은 `calibrate_belt.py`가 정한다.
+   ```
+   python3 calibrate_belt.py --line line2
+   ```
+   `config/line2.yaml`의 `center_x`·`center_y`는 검사 자리(대개 영역 가운데)로 둔다. 다 보일 때까지 다가가기(`align_on: lead`)를 쓰려면 `view_enter`·`view_exit`에 부품이 들어오는 쪽·나가는 쪽 영역 끝을 적는다.
 
 ## 4. 부품 사진 찍기
 

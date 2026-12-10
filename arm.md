@@ -251,7 +251,7 @@ python3 calib_arm.py --arm arm2 --camera cam1 --detect obj --part poly   # 다�
 - 상자 두 개에 걸친 덩어리(청록, 주황)는 벨트 색에서 본 각도가 가까운 색으로 이름 붙인다(파랑 −96°, 빨강 33°, 노랑 90°, 초록 142°, `camera-ros.py`의 기준 각에서 보라를 뺐다).
 - 줄 형식은 `camera-obj.py`와 같고 이름 자리에 색이 들어간다(`BLOCKS YELLOW@198,190;px=…`). `part_shapes.py`가 그대로 읽는다.
 - 쓰는 곳: 라인·셀은 `detect:=color`, 보정 도구는 `--detect color`, 화면 확인은 `python3 camera_snap.py --detect color --label <색>`(이번만 값을 바꾸려면 `--set CHROMA_GAP=15`처럼 붙인다). 화면 확인은 덩어리마다 색 이름과 a·b 평균, L 가운데·상위 사분위를 보이고, 상위 사분위가 95 이상이면 잘린다고 알린다.
-- 상자 값(`CHROMA_GAP`, 각 상자의 여유)은 2026-12-10에 벨트와 탁자 위 노랑 조각만 보고 정했다. 실제 네 색 부품을 올려 `camera_snap.py --detect color`로 재고 맞춘다. cam2는 찾는 영역도 아직 cam1 값이다.
+- 상자 값(`CHROMA_GAP`, 각 상자의 여유)은 2026-12-10에 벨트와 탁자 위 노랑 조각만 보고 정했다. 실제 네 색 부품을 올려 `camera_snap.py --detect color`로 재고 맞춘다. cam2는 찾는 영역도 아직 cam1 값이다. 정하는 법: `python3 camera_snap.py --camera cam2 --detect color --grid`로 카메라 좌표 격자(20 px마다 선, 40 px마다 숫자)를 그린 화면을 찍고, 벨트 2에서 부품이 지나가는 곳을 (x, y, 너비, 높이)로 읽는다. `--set "OBJ_ROI=(x,y,w,h)"`로 이번만 넣어 확인한 뒤, `config/camera.json`의 `scripts.camera-color.py.cam2`와 `scripts.camera-obj.py.cam2`에 `"OBJ_ROI": [x, y, w, h]`로 적는다(현장 점검표 3-3절).
 
 물건마다 가운데 뒤에 모양 값을 `;`로 붙여 낸다(2026-12-10, 부품 구별용). 예: `OBJ@198,163;px=3920;w=112;h=49;rot=4;el=0.55;den=0.71;sol=0.88;…`. 값의 뜻은 `camera-obj.py` 머리 주석에 있다. 가운데만 읽는 쪽(라인 정렬, 보정 도구)은 뒤의 값을 무시하고, `part_shapes.py`가 모양 값까지 읽는다. 지금 무엇이 잡히는지는 `python3 camera_snap.py --label <부품>`으로 본다. 10장 찍어 덩어리 수와 모양 값의 흔들림을 보이고, 테두리를 그린 화면을 `captures/`에 남긴다. 셀을 닫고 쓴다.
 
