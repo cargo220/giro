@@ -1,0 +1,9 @@
+{
+  "camera_height_mm": null,
+  "ring_height_mm": null,
+  "ring_model": null,
+  "ring_diameter_mm": null,
+  "room_light": "천장 형광등(전원 60 Hz, 120번/초 깜빡임) + 링 조명 켬",
+  "board": "OpenMV H7 (OV5640), 펌웨어 4.4.2, 노출 8333 us·게인 0 dB 고정",
+  "note": "빈 칸(null)은 현장에서 잰다: camera_height_mm 벨트 윗면→렌즈, ring_height_mm 벨트 윗면→링 아랫면, ring_diameter_mm 링 바깥지름, ring_model 링 이름(모르면 '모름'). 순서표 docs/2026-12-10-vision-photos.md (cam1)"
+}

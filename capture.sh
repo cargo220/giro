@@ -3,7 +3,7 @@
 # 넘긴 인자는 그대로 capture_dataset.py로 간다.
 #
 #   ./capture.sh --part P003
-#   ./capture.sh --part P003 --exposure 3000 7500
+#   ./capture.sh --part P003 --exposure 8333 16667
 #   ./capture.sh --part P003 --kind dent --depth 0.6 --width 10
 # 화면(DISPLAY)이 있으면 미리보기 창도 띄운다. 키는 위 칸에서 누른다. 창에서도 한 글자 키는 받는다.
 # 띄어쓰기가 있는 메모는 인자 대신 위 칸에서 n으로 넣는다.

@@ -1,4 +1,6 @@
 build/
 __pycache__/
 dataset/frames/
+dataset/stream/
 sim/mirobot/
+state/

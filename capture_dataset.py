@@ -7,7 +7,7 @@
 #
 #   python3 capture_dataset.py --part P003
 #   python3 capture_dataset.py --part P003 --view                  # 미리보기 창도 띄운다
-#   python3 capture_dataset.py --part P003 --exposure 3000 7500    # 한 번 저장에 노출마다 한 장
+#   python3 capture_dataset.py --part P003 --exposure 8333 16667   # 한 번 저장에 노출마다 한 장(형광등 주기의 정수배)
 #   python3 capture_dataset.py --part P003 --kind dent --depth 0.6 --width 10
 #   python3 capture_dataset.py --part C001 --auto 0.5 --count 40   # 0.5초마다 저장. 벨트로 훑을 때
 #   python3 capture_dataset.py --part M001 --camera cam2           # 두 번째 카메라. 장비 기록은 rig-cam2.json
@@ -168,10 +168,12 @@ def label_problem(label):
     return None
 
 
-def board_source(exposures):
-    """보드 스크립트의 노출 줄을 바꾸고 주석을 뺀다. 잠그는 채널 값도 함께 돌려준다.
-    게인과 노출은 보드가 프레임마다 실제 값을 알려 주므로 여기서 읽지 않는다."""
+def board_source(exposures, camera=None):
+    """보드 스크립트에 그 카메라 값(config/camera.json, 게인 등)을 넣고 노출 줄을 바꾼 뒤 주석을 뺀다.
+    잠그는 채널 값도 함께 돌려준다. 게인과 노출은 보드가 프레임마다 실제 값을 알려 주므로 여기서 읽지 않는다."""
+    import camera_params
     text = BOARD_SCRIPT.read_text(encoding="utf-8")
+    text = camera_params.apply(text, camera_params.values(camera, BOARD_SCRIPT.name)[0])
     value = "(%s,)" % ", ".join(str(int(e)) for e in exposures)
     text, n = re.subn(r"^EXPOSURES_US = .*$", "EXPOSURES_US = %s" % value, text, flags=re.M)
     if n != 1:
@@ -596,7 +598,8 @@ def main():
     ap.add_argument("--camera", default="cam1", help="config/devices.json의 카메라 이름. 장비 기록도 이 카메라 것을 쓴다")
     ap.add_argument("--port", default="", help="카메라 포트 경로. 주면 --camera의 포트 대신 쓴다")
     ap.add_argument("--protocol", default="auto", choices=("auto", "legacy", "new"))
-    ap.add_argument("--exposure", type=int, nargs="+", default=[7500], help="노출 µs, 여럿이면 번갈아")
+    ap.add_argument("--exposure", type=int, nargs="+", default=[8333],
+                    help="노출 µs, 여럿이면 번갈아. 형광등 주기(8333)의 정수배로 준다")
     ap.add_argument("--auto", type=float, default=0.0, help="이 초마다 저장. 0이면 키로만")
     ap.add_argument("--count", type=int, default=0, help="이만큼 저장하면 끝. 0이면 끝없이")
     ap.add_argument("--kind", default="none", choices=KINDS, help="결함 종류 첫 값")
@@ -643,7 +646,12 @@ def main():
     print(msg)
     if not ok:
         return 1
-    source, rgb_gain = board_source(args.exposure)
+    import camera_params
+    for e in args.exposure:
+        note = camera_params.exposure_note(e, camera_params.load().get("mains_hz", 60))
+        if note:
+            print(note.replace("EXPOSURE_US", "--exposure"))
+    source, rgb_gain = board_source(args.exposure, args.camera)
     turner = None
     if args.turn is not None:
         turner, msg = open_turner(args)
