@@ -5,9 +5,10 @@
 # 줄 형식은 camera-ros.py와 같다: "BLOCKS OBJ@170,67". 물건이 없으면 "BLOCKS"이다.
 # 그래서 block_bridge_node.py(-p script:=camera-obj.py), calib_arm.py(--detect obj)가 그대로 읽는다.
 # 2026-12-10부터 가운데 뒤에 모양 값을 ;로 붙인다(부품 구별용, part_shapes.py가 읽는다). 예:
-#   "BLOCKS OBJ@198,163;px=3920;w=112;h=49;rot=4;el=0.55;den=0.71;sol=0.88;conv=0.92;rnd=0.40;per=330;M=114;m=50"
+#   "BLOCKS OBJ@198,163;px=3920;w=112;h=49;rot=4;el=0.55;den=0.71;sol=0.88;conv=0.92;rnd=0.40;per=330;M=114;m=50;bx=142;by=139"
 #   px 덩어리 픽셀 수, w h 둘레 사각형, rot 장축 각도(0~180°), el 길쭉함(0 둥글다 ~ 1 선), den 둘레 사각형 채움,
-#   sol 볼록 껍질 채움(구멍·파인 곳이 있으면 작다), conv 볼록함, rnd 둥근 정도, per 둘레, M m 장축·단축 길이(px).
+#   sol 볼록 껍질 채움(구멍·파인 곳이 있으면 작다), conv 볼록함, rnd 둥근 정도, per 둘레, M m 장축·단축 길이(px),
+#   bx by 둘레 사각형 왼쪽 위 꼭짓점(라인이 부품 앞 끝으로 세울 때 쓴다).
 # 펌웨어에 없는 값은 빼고 낸다. 가운데만 읽는 쪽(BLOCK_RE "이름@x,y")은 뒤의 ;값을 무시한다.
 # 가운데는 덩어리 픽셀의 무게중심이다. 물건이 탐색 영역 밖으로 걸치면 잘린 만큼 가운데가 틀어진다.
 #
@@ -115,6 +116,9 @@ FEATURES = [
     ("per", lambda b: b.perimeter(), 0),
     ("M", lambda b: _len(b.major_axis_line()), 0),
     ("m", lambda b: _len(b.minor_axis_line()), 0),
+    # 둘레 사각형 왼쪽 위 꼭짓점. 라인이 부품 앞 끝(벨트 방향)으로 세울 때 쓴다(line_controller_node.py align_on: lead).
+    ("bx", lambda b: b.x(), 0),
+    ("by", lambda b: b.y(), 0),
 ]
 
 

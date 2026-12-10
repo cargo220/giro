@@ -21,7 +21,7 @@
 # 게인은 게인 → 노출 → 게인 순서로 잠근다(아래 센서 잠금 주석). 밝기 조절(AUTO_GAIN)은 camera-obj.py와 같고 끈다.
 #
 # 줄 형식은 camera-obj.py와 같고 이름 자리에 색이 들어간다. part_shapes.py가 그대로 읽는다.
-#   "BLOCKS BLUE@198,190;px=3920;w=112;h=49;rot=4;el=0.55;den=0.71;sol=0.88;conv=0.92;rnd=0.40;per=330;M=114;m=50"
+#   "BLOCKS BLUE@198,190;px=3920;w=112;h=49;rot=4;el=0.55;den=0.71;sol=0.88;conv=0.92;rnd=0.40;per=330;M=114;m=50;bx=142;by=166"
 # 물건이 없으면 "BLOCKS"이다. 처음 벨트 색과 상자, 바뀐 벨트 색과 게인은 따로 줄로 남긴다.
 # 카메라마다 다른 값(영역·게인 등)은 config/camera.json에서 바꿔 넣는다(camera_params.py).
 
@@ -130,6 +130,9 @@ FEATURES = [
     ("per", lambda b: b.perimeter(), 0),
     ("M", lambda b: _len(b.major_axis_line()), 0),
     ("m", lambda b: _len(b.minor_axis_line()), 0),
+    # 둘레 사각형 왼쪽 위 꼭짓점. 라인이 부품 앞 끝(벨트 방향)으로 세울 때 쓴다(line_controller_node.py align_on: lead).
+    ("bx", lambda b: b.x(), 0),
+    ("by", lambda b: b.y(), 0),
 ]
 
 
