@@ -3,6 +3,7 @@
 #   ros2 launch launch/giro_cell.launch.py                         # line1 하나
 #   ros2 launch launch/giro_cell.launch.py lines:=line1,line2      # 두 라인
 #   ros2 launch launch/giro_cell.launch.py lines:=line1,line2 arms:=false camera:=false
+#   ros2 launch launch/giro_cell.launch.py lines:=line1,line2 inspect:=true   # 롤러 검사 사진도 같이 모은다
 # lines는 config/devices.json의 lines 이름을 쉼표로 이은 것이다. 라인마다 namespace, 컨트롤러, 카메라를 쓴다.
 # 같은 컨트롤러를 두 라인이 쓰거나 없는 라인 이름이면 이유를 알리고 아무것도 띄우지 않는다.
 # 키보드 창은 띄우지 않는다. 조작은 conveyor_teleop.py·arm_teleop.py를 따로 연다.
@@ -16,6 +17,9 @@
 #                         camera:=false면 띄우지 않는다
 #   line_controller_node.py  블럭을 카메라 쪽으로 보내 측정 범위 중앙에 세운다. auto:=true면 켜진 채로 시작한다
 #   rqt_image_view        카메라 화면. image_view:=false면 띄우지 않는다
+#   inspect_record.py     inspect:=true일 때 롤러 검사(라인 설정 roller_inspect)가 켜진 라인(지금 line1)에 띄운다.
+#                         롤러 위 원기둥을 돌리는 동안 카메라 화면을 벨트 위치·각도와 함께 dataset/inspect/에 저장한다.
+#                         camera:=false면 찍을 화면이 없어 띄우지 않는다
 
 import sys
 from pathlib import Path
@@ -48,6 +52,8 @@ def generate_launch_description():
         DeclareLaunchArgument("detect", default_value="block",
                               description="block: 다섯 색 블럭(camera-ros.py), obj: 벨트보다 밝은 물건(camera-obj.py), "
                                           "color: 색으로 찾는 부품(camera-color.py)"),
+        DeclareLaunchArgument("inspect", default_value="false",
+                              description="롤러 검사 사진(inspect_record.py)을 롤러 라인에 같이 띄울지"),
     ]
     return LaunchDescription(args + [OpaqueFunction(function=cell_actions)])
 
@@ -77,4 +83,10 @@ def cell_actions(context):
     nodes = []
     for name in names:
         nodes += line_parts.actions(context, name)
+    if LaunchConfiguration("inspect").perform(context) == "true":
+        if LaunchConfiguration("camera").perform(context) != "true":
+            nodes.append(LogInfo(msg="giro_cell: inspect:=true지만 camera:=false라 롤러 검사 사진을 찍지 않는다."))
+        elif not line_parts.inspect_lines(names):
+            nodes.append(LogInfo(msg="giro_cell: inspect:=true지만 띄운 라인(%s)에 롤러 검사(roller_inspect)가 "
+                                     "켜진 라인이 없어 사진을 찍지 않는다." % ",".join(names)))
     return nodes

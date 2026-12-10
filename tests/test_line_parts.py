@@ -59,3 +59,34 @@ class LinePartsTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class InspectRecordTest(unittest.TestCase):
+    """inspect:=true면 롤러 검사(roller_inspect)가 켜진 라인에 inspect_record.py를 같이 띄운다."""
+
+    def test_inspect_true_adds_recorder_on_roller_line(self):
+        nodes = {n["name"]: n for n in line_parts.describe("line1", dict(OPTS, inspect="true"), DEV, ARMS)}
+        rec = nodes["inspect_record_line1"]
+        self.assertEqual(rec["script"], "inspect_record.py")
+        self.assertFalse(rec["ros"])                     # 자기 인자를 argparse로 읽어 --ros-args를 붙이지 않는다
+        self.assertEqual(rec["extra"][:2], ["--line", "line1"])
+        self.assertIn("--rev-mm", rec["extra"])          # 라인 설정의 rev_mm을 같이 쓴다
+
+    def test_inspect_off_or_camera_off_or_no_roller_line(self):
+        import tempfile
+        names = lambda line, opts, dev=DEV: {n["name"] for n in line_parts.describe(line, opts, dev, ARMS)}
+        self.assertNotIn("inspect_record_line1", names("line1", OPTS))
+        self.assertNotIn("inspect_record_line1", names("line1", dict(OPTS, inspect="true", camera="false")))
+        with tempfile.TemporaryDirectory() as d:
+            plain = Path(d) / "plain.yaml"
+            plain.write_text("line_controller:\n  ros__parameters:\n    axis: \"x\"\n")
+            dev = {**DEV, "lines": {**DEV["lines"], "line2": dict(DEV["lines"]["line2"], params=str(plain))}}
+            self.assertNotIn("inspect_record_line2", names("line2", dict(OPTS, inspect="true"), dev))
+            self.assertEqual(line_parts.inspect_lines(["line1", "line2"], dev), ["line1"])
+
+    def test_plain_script_command_has_no_ros_args(self):
+        rec = {"name": "inspect_record_line1", "script": "inspect_record.py", "namespace": "", "params": [],
+               "extra": ["--line", "line1"], "ros": False}
+        cmd = line_parts.command(rec)
+        self.assertNotIn("--ros-args", cmd)
+        self.assertEqual(cmd[-2:], ["--line", "line1"])

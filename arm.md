@@ -534,6 +534,7 @@ python3 parts_table.py pick 5_rear pick_4_tank  # 집는 점이 같은 자리면
 ```
 python3 arm_cmd.py arm2 sort loop       # 처음 한 번만 y. 라인이 부품을 세울 때마다 구별해서 옮긴다. Ctrl+C로 끝
 python3 inspect_record.py               # 다른 터미널: 롤러 검사 사진을 벨트 위치와 함께 모은다(dataset/inspect/)
+                                        # 셀을 ./cell.sh lines:=line1,line2 inspect:=true로 띄우면 따로 켤 필요 없다
 python3 cell_state.py                   # 롤러 상태와 벨트 2 순서 기록을 본다
 python3 cell_state.py pop line2         # 순서 기록 맨 앞을 꺼낸다(손으로 치웠을 때)
 ```

@@ -13,10 +13,10 @@ import mirobot  # noqa: E402
 CAMERA_SCRIPTS = {"block": "camera-ros.py", "obj": "camera-obj.py", "color": "camera-color.py"}
 # describe()가 받는 opts 키. 런치 인자 이름과 같다.
 OPT_KEYS = ("belt_mode", "belt_port", "address", "pause_sec", "auto", "camera", "cam_port",
-            "image_view", "arms", "detect")
+            "image_view", "arms", "detect", "inspect")
 # 런치 파일이 선언하지 않은 인자의 처음 값.
 DEFAULTS = {"belt_port": "", "address": "10", "pause_sec": "0.0", "cam_port": "", "arms": "true",
-            "detect": "block"}
+            "detect": "block", "inspect": "false"}
 
 
 def line_params(path):
@@ -67,14 +67,43 @@ def describe(line_name, opts, devices_cfg=None, arms_cfg=None):
                       "params": [("port", opts.get("cam_port") or line["camera"]),
                                  ("script", str(ROOT / CAMERA_SCRIPTS[detect]))],
                       "extra": []})
+    params = line_params(ROOT / line["params"])
     nodes.append({"name": "line_controller_" + line_name, "script": "line_controller_node.py", "namespace": ns,
-                  "params": [("auto", opts["auto"])] + line_params(ROOT / line["params"]),
+                  "params": [("auto", opts["auto"])] + params,
                   "extra": []})
     if opts["image_view"] == "true":
         topic = "/%s/camera/image_raw" % ns if ns else "/camera/image_raw"
         nodes.append({"name": "image_view_" + line_name, "script": "rqt_image_view", "namespace": ns,
                       "params": [], "extra": [topic]})
+    settings = dict(params)
+    if opts.get("inspect", "false") == "true" and opts["camera"] == "true" and settings.get("roller_inspect") == "true":
+        # 롤러 검사 사진(inspect_record.py). 자기 인자를 argparse로 읽고 토픽 이름공간도 --line으로 스스로 정해
+        # --ros-args를 붙이지 않는다. 한 바퀴 거리는 라인 자동 정렬과 같은 rev_mm을 쓴다.
+        extra = ["--line", line_name]
+        if "rev_mm" in settings:
+            extra += ["--rev-mm", settings["rev_mm"]]
+        nodes.append({"name": "inspect_record_" + line_name, "script": "inspect_record.py", "namespace": ns,
+                      "params": [], "extra": extra, "ros": False})
     return nodes
+
+
+def inspect_lines(names, devices_cfg=None):
+    """라인 이름들 가운데 롤러 검사(roller_inspect)가 켜진 라인."""
+    out = []
+    for name in names:
+        line = devices.line(name, devices_cfg)
+        if dict(line_params(ROOT / line["params"])).get("roller_inspect") == "true":
+            out.append(name)
+    return out
+
+
+def command(node):
+    """describe()의 노드 하나를 실행 명령으로 바꾼다."""
+    if not node["script"].endswith(".py"):
+        return ["ros2", "run", "rqt_image_view", node["script"]] + node["extra"]
+    if node.get("ros", True):
+        return script(node["script"], node["namespace"], *node["params"]) + node["extra"]
+    return ["python3", str(ROOT / node["script"])] + node["extra"]
 
 
 def script(name, namespace, *params):
@@ -100,12 +129,7 @@ def actions(context, line_name):
             pass  # 런치 파일이 선언하지 않은 인자는 DEFAULTS를 쓴다
     result = []
     for node in describe(line_name, opts):
-        if node["script"].endswith(".py"):
-            cmd = script(node["script"], node["namespace"], *node["params"]) + node["extra"]
-            kwargs = {}
-        else:
-            cmd = ["ros2", "run", "rqt_image_view", node["script"]] + node["extra"]
-            # Qt 창은 SIGINT에 잘 반응하지 않는다. 오래 기다리지 않고 1초 뒤 SIGTERM으로 닫는다.
-            kwargs = {"sigterm_timeout": "1"}
-        result.append(ExecuteProcess(name=node["name"], cmd=cmd, output="screen", **kwargs))
+        # Qt 창은 SIGINT에 잘 반응하지 않는다. 오래 기다리지 않고 1초 뒤 SIGTERM으로 닫는다.
+        kwargs = {} if node["script"].endswith(".py") else {"sigterm_timeout": "1"}
+        result.append(ExecuteProcess(name=node["name"], cmd=command(node), output="screen", **kwargs))
     return result
