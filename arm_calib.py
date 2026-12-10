@@ -109,10 +109,29 @@ def loo_errors(kind, px, xy):
     return np.array(out)
 
 
+# 점들이 옆으로 퍼진 폭(가장 좁은 방향의 표준편차, px)이 이보다 작으면 닮음꼴만 쓴다.
+# 점이 거의 한 줄이면 아핀·호모그래피는 줄과 수직인 방향을 정하지 못한다. 한 점씩 뺀 오차는 줄 위의 점으로만 재니
+# 작게 나와도 옆으로는 엉뚱하게 바뀐다. 2026-12-10 원기둥 한 줄(u 194~201)에서 호모그래피가 골라졌는데,
+# 13 px 옆 픽셀을 벨트 방향으로 44 mm 떨어진 자리로 보냈다. 닮음꼴은 같은 픽셀을 옆으로 11 mm만 옮겼다.
+MIN_SPREAD_PX = 8.0
+
+
+def pixel_spread(px):
+    """픽셀 점들이 가장 좁게 퍼진 방향의 표준편차(px). 점이 한 줄이면 0에 가깝다."""
+    pts = np.asarray(px, float)
+    if len(pts) < 2:
+        return 0.0
+    c = pts - pts.mean(axis=0)
+    return float(np.linalg.svd(c, compute_uv=False)[-1] / np.sqrt(len(pts)))
+
+
 def choose(px, xy):
-    """점 수와 한 점씩 뺀 오차로 방식을 고른다. (방식, 행렬, 맞춘 오차, 한 점씩 뺀 오차)."""
+    """점 수와 한 점씩 뺀 오차로 방식을 고른다. (방식, 행렬, 맞춘 오차, 한 점씩 뺀 오차).
+    점이 거의 한 줄이면(MIN_SPREAD_PX) 닮음꼴만 본다."""
     n = len(px)
     kinds = ["similarity", "affine"] + (["homography"] if n >= 6 else [])
+    if pixel_spread(px) < MIN_SPREAD_PX:
+        kinds = ["similarity"]
     best = None
     for kind in kinds:
         if n < MIN_POINTS[kind]:
@@ -150,7 +169,79 @@ def summarize(points):
         # 보정할 때 팔 끝을 둔 높이. 확인 이동(o)은 이 높이로 내려간다.
         "hover_z": round(float(np.mean([p["z"] for p in points])), 2),
         "range": {"x": [min(xs), max(xs)], "y": [min(ys), max(ys)]},
+        # 벨트로 훑기에서 벨트 방향을 잰 놓임을 지나는 벨트 방향 선. 그 놓임을 벨트 가운데에 두면 벨트 중앙선이다.
+        "center_line": center_line(points),
+        # 점이 옆으로 퍼진 폭(px). MIN_SPREAD_PX보다 작으면 닮음꼴만 썼다.
+        "spread_px": round(pixel_spread(px), 1),
     }
+
+
+# 벨트 D축 1에 벨트가 실제로 가는 거리(mm). 모터 걸음으로 정해져, 사람이 컵을 대어 잰 거리보다 훨씬 정확하다.
+# 그래서 벨트로 계산하는 점은 컵으로 잰 벨트 방향의 "방향"만 쓰고, 거리는 이 값으로 계산한다.
+# 2026-12-10 카메라로 견줘 봤다: 벨트 D 50에 원기둥이 화면에서 64 px 갔고, 원기둥 길이 90 mm가 117 px였다
+# (0.77 mm/px) → 벨트 D 1 ≈ 0.99 mm. 같은 날 컵으로 두 번 잰 값은 1.15, 1.18이라 컵 대는 오차가 15% 넘게 들어갔다.
+BELT_MM_PER_D = 1.0
+
+
+def measured_belt_vector(points):
+    """가장 최근에 벨트 방향을 잰 점에서, 컵으로 잰 그대로의 벨트 D 1당 팔 (X, Y) 이동. 없으면 None.
+    방향을 잰 점(source "belt-dir")은 기준 점(belt_from)과 같은 놓임에서 벨트만 옮긴 뒤 사람이 컵을 대어 잡은 점이다."""
+    for p in reversed(points):
+        ref = p.get("belt_from")
+        if p.get("source") == "belt-dir" and ref and p.get("d") is not None:
+            dd = p["d"] - ref["d"]
+            if abs(dd) >= 1.0:
+                return ((p["x"] - ref["x"]) / dd, (p["y"] - ref["y"]) / dd)
+    return None
+
+
+def belt_vector(points):
+    """벨트 D 1당 팔 (X, Y) 이동. 방향은 컵으로 잰 값, 거리는 BELT_MM_PER_D다. 없으면 None."""
+    raw = measured_belt_vector(points)
+    if raw is None:
+        return None
+    n = float(np.hypot(*raw))
+    if n == 0:
+        return None
+    return (raw[0] / n * BELT_MM_PER_D, raw[1] / n * BELT_MM_PER_D)
+
+
+def belt_xy(ref, vec, d):
+    """기준 점 ref(x, y, d)에서 벨트가 d까지 갔을 때 부품의 팔 (X, Y)."""
+    dd = d - ref["d"]
+    return ref["x"] + dd * vec[0], ref["y"] + dd * vec[1]
+
+
+def refresh_belt_points(points):
+    """벨트로 계산한 점(source "belt")의 팔 X·Y를 지금의 belt_vector로 다시 계산한다. 바꾼 점 수를 돌려준다.
+    계산 방식이 바뀌었거나(예전 파일) 벨트 방향을 다시 쟀을 때 쓴다."""
+    vec = belt_vector(points)
+    if vec is None:
+        return 0
+    changed = 0
+    for p in points:
+        ref = p.get("belt_from")
+        if p.get("source") == "belt" and ref and p.get("d") is not None:
+            x, y = belt_xy(ref, vec, p["d"])
+            x, y = round(float(x), 3), round(float(y), 3)
+            if abs(x - p["x"]) > 1e-3 or abs(y - p["y"]) > 1e-3:
+                p["x"], p["y"] = x, y
+                changed += 1
+    return changed
+
+
+def center_line(points):
+    """벨트 방향을 잰 놓임의 기준 점을 지나 벨트 방향으로 뻗는 선 {"x", "y", "dx", "dy"}(방향은 단위벡터). 없으면 None."""
+    vec = belt_vector(points)
+    if vec is None:
+        return None
+    ref = next(p["belt_from"] for p in reversed(points)
+               if p.get("source") == "belt-dir" and p.get("belt_from"))
+    n = float(np.hypot(*vec))
+    if n == 0:
+        return None
+    return {"x": round(float(ref["x"]), 3), "y": round(float(ref["y"]), 3),
+            "dx": round(vec[0] / n, 6), "dy": round(vec[1] / n, 6)}
 
 
 def load(path):
@@ -160,10 +251,13 @@ def load(path):
         return json.load(f)
 
 
-def save(path, arm, camera, points, part=""):
+def save(path, arm, camera, points, part="", center_tol=None):
     data = {"arm": arm, "camera": camera, "part": part or None,
             "time": datetime.now().astimezone().isoformat(timespec="seconds"),
             "points": points, "fit": summarize(points)}
+    if center_tol is not None:
+        # 벨트 중앙 집기. 집을 때 물건 가운데를 벨트 중앙선 위로 옮겨 잡고, 이보다(mm) 많이 벗어났으면 집지 않는다.
+        data["center_tol_mm"] = float(center_tol)
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
@@ -178,6 +272,27 @@ def pixel_to_arm(calib, u, v):
         raise ValueError("보정 결과가 없다. 점을 %d개 이상 모은다" % MIN_FIT_POINTS)
     x, y = _apply(fitted["matrix"], [(u, v)])[0]
     return float(x), float(y)
+
+
+def pick_xy(calib, u, v):
+    """집을 팔 (X, Y)와 물건 가운데가 벨트 중앙선에서 옆으로 벗어난 거리(mm, 부호 포함)를 돌려준다.
+    보정 파일에 center_tol_mm가 없으면 픽셀을 바꾼 자리 그대로이고 거리는 None이다.
+    있으면 무거운 원기둥처럼 가운데를 잡아야 하는 물건이다. 벨트 방향 위치는 카메라로 정하고, 옆 위치는
+    벨트 중앙선 위로 옮겨 잡는다. center_tol_mm보다 많이 벗어났으면 ValueError(이유)."""
+    x, y = pixel_to_arm(calib, u, v)
+    tol = calib.get("center_tol_mm") if "fit" in calib else None
+    if tol is None:
+        return x, y, None
+    line = (calib.get("fit") or {}).get("center_line")
+    if not line:
+        raise ValueError("벨트 중앙 집기인데 중앙선이 없다. calib_arm.py의 벨트로 훑기(v)로 벨트 방향을 먼저 잰다")
+    px, py = x - line["x"], y - line["y"]
+    along = px * line["dx"] + py * line["dy"]
+    side = -px * line["dy"] + py * line["dx"]
+    if abs(side) > tol:
+        raise ValueError("물건 가운데가 벨트 중앙선에서 %.1f mm 벗어났다(허용 %.1f mm). 가운데를 잡아야 기울지 않으니"
+                         " 벨트 가운데로 다시 놓는다" % (abs(side), tol))
+    return line["x"] + along * line["dx"], line["y"] + along * line["dy"], side
 
 
 def trusted(calib, x, y):

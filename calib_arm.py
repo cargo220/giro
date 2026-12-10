@@ -31,6 +31,12 @@
 #   k        보정 결과와 점마다 오차                  o → y  카메라가 본 블럭 위로 팔이 가 본다(확인)
 #   v        벨트로 훑기. 팔은 두고 벨트로 부품을 옮기며 점을 모은다(아래)
 #
+# 벨트 중앙 집기 (--center MM)
+#   무거운 원기둥은 가운데를 잡아야 기울지 않는다. 원기둥은 벨트를 가로질러 놓이니 가운데가 곧 벨트 중앙이다.
+#   벨트로 훑기에서 벨트 방향을 잰 놓임(원기둥을 벨트 가운데에 둔 자리)을 지나는 벨트 방향 선이 벨트 중앙선이다.
+#   --center를 주면 집을 때(o, arm_cmd.py) 벨트 방향 위치는 카메라로 정하고, 옆 위치는 중앙선 위로 옮겨 잡는다.
+#   물건 가운데가 중앙선에서 MM보다 벗어나 있으면 집지 않는다. 값은 보정 파일(center_tol_mm)에 남는다.
+#
 # 벨트로 훑기 (v)
 #   부품은 벨트 위에서만 집으니, 벨트가 부품을 옮기게 하고 팔 좌표는 벨트가 간 거리로 계산한다.
 #   부품 팔 좌표 = 기준 점의 팔 좌표 + (지금 D − 기준 점의 D) × 벨트 방향(벨트 1 mm에 팔 X·Y가 움직이는 양)
@@ -41,6 +47,7 @@
 #   4. 팔을 화면 밖으로 치우고 v → 같은 벨트 키 → y. 팔은 그대로 두고 벨트를 --belt-step mm씩 옮기며
 #      점을 모은다. 부품이 측정 범위 끝에 가까워지거나, 직선에서 벗어나거나, --belt-max mm를 가면 멈춘다
 #   5. 부품을 벨트 반대쪽 가장자리로 옮겨 1처럼 기준 점을 잡고, v로 그 줄을 훑는다(벨트 방향은 이미 안다)
+#      원기둥은 축을 벨트와 수직으로 두니 옆으로 몇 mm밖에 못 옮긴다. 그 옆 간격이 좌우(거울상)를 가르는 근거다
 #   벨트만 움직이고 팔은 움직이지 않는다. 아무 키나 누르면 지금 칸을 마치고 멈춘다.
 # 팔 조종 키는 arm_teleop.py와 같다(w s a d r f z c + - p b h u q …).
 # j로 관절 모드를 켜면 1~6으로 관절을 고르고 w s로 그 관절만 돌린다. 직교 이동이 한계에 걸릴 때 쓴다.
@@ -72,7 +79,8 @@ from term_keys import Terminal
 
 # --detect로 고르는 카메라 스크립트. block은 다섯 색 블럭, obj는 벨트보다 밝은 물건(모양·색 무관)이다.
 BOARD_SCRIPTS = {"block": Path(__file__).with_name("camera-ros.py"),
-                 "obj": Path(__file__).with_name("camera-obj.py")}
+                 "obj": Path(__file__).with_name("camera-obj.py"),
+                 "color": Path(__file__).with_name("camera-color.py")}
 BLOCK_RE = re.compile(r"([A-Z]+)@(-?\d+),(-?\d+)")
 # 픽셀을 잡을 때 이 시간(초) 안의 읽기를 모은다. 그 안에서 블럭이 이만큼(px) 넘게 흔들리면 다시 잡는다.
 STABLE_SEC = 1.0
@@ -87,9 +95,11 @@ BELT_SETTLE_SEC = 0.3    # 벨트가 선 뒤 부품이 가라앉기를 기다리
 BELT_WAIT_SEC = 8.0      # 한 칸이 끝나기까지, 또는 끝난 뒤 부품을 다시 잡기까지 기다리는 최대 시간
 BELT_D_TOL = 0.1         # 벨트 위치(D)가 같다고 보는 차이
 BELT_LINE_PX = 3.0       # 벨트 점이 지금까지의 직선에서 이만큼 벗어나면 넣지 않고 멈춘다
-BELT_EDGE_PX = 10.0      # 다음 칸 예상 자리가 측정 범위 끝에서 이만큼 안쪽이 아니면 멈춘다
-# 벨트 1 mm에 팔이 움직인 거리가 이 범위 밖이면 컵을 댄 자리가 틀렸을 수 있다고 알린다.
-BELT_SCALE_OK = (0.85, 1.15)
+BELT_EDGE_PX = 25.0      # 다음 칸 예상 가운데가 측정 범위 끝에서 이만큼 안쪽이 아니면 멈춘다. 원기둥은
+                         # 벨트 방향으로 약 45 px라 가운데가 끝에서 25 px 안쪽이어야 몸통이 범위에 다 든다
+# 벨트 방향을 잴 때 컵으로 잰 거리(벨트 D 1당 팔 mm)가 이 범위 밖이면 컵을 비켜 댔다고 보고 다시 재게 한다.
+# 계산은 D 1 = 1 mm로 하지만, 컵을 비켜 댄 만큼 방향과 기준 점도 틀어진다. 20 mm를 재면 8%는 1.6 mm다.
+BELT_SCALE_OK = (0.92, 1.08)
 ROI_RE = re.compile(r"^(?:SEARCH_ROI|OBJ_ROI) = \((\d+), (\d+), (\d+), (\d+)\)", re.M)
 
 
@@ -99,22 +109,11 @@ def board_roi(script):
     return tuple(int(v) for v in m.groups()) if m else None
 
 
-def belt_vector(points):
-    """가장 최근에 벨트 방향을 잰 점에서 벨트 1 mm당 팔 (X, Y) 이동을 돌려준다. 없으면 None.
-    방향을 잰 점은 기준 점(belt_from)과 같은 놓임에서 벨트만 옮긴 뒤 사람이 컵을 대어 잡은 점이다."""
-    for p in reversed(points):
-        ref = p.get("belt_from")
-        if p.get("source") == "belt-dir" and ref and p.get("d") is not None:
-            dd = p["d"] - ref["d"]
-            if abs(dd) >= 1.0:
-                return ((p["x"] - ref["x"]) / dd, (p["y"] - ref["y"]) / dd)
-    return None
+# 벨트 1 mm당 팔 (X, Y) 이동. 계산은 arm_calib에 있다(벨트 중앙선도 같은 점으로 정한다).
+belt_vector = ac.belt_vector
 
 
-def belt_xy(ref, vec, d):
-    """기준 점에서 벨트가 d까지 갔을 때 부품의 팔 (X, Y)."""
-    dd = d - ref["d"]
-    return ref["x"] + dd * vec[0], ref["y"] + dd * vec[1]
+belt_xy = ac.belt_xy
 
 
 def inside(roi, uv, margin):
@@ -218,6 +217,10 @@ class Calib(at.Teleop):
         self.belt_run = None         # 벨트로 훑기(v) 진행 상태
         self.belt_opts = {"step": BELT_STEP_MM, "dir": BELT_DIR_MM, "max": BELT_MAX_MM}
         self.roi = None          # 카메라 측정 범위 (x, y, w, h). 모르면 None
+        self.center_tol = None   # 벨트 중앙 집기 허용 mm(--center). None이면 중앙 집기가 아니다
+
+    def save(self):
+        ac.save(self.path, self.arm.name, self.camera, self.points, self.part, self.center_tol)
 
     def fitted(self):
         return ac.summarize(self.points)
@@ -230,7 +233,7 @@ class Calib(at.Teleop):
                  "time": datetime.now().astimezone().isoformat(timespec="seconds")}
         point.update(extra or {})
         self.points.append(point)
-        ac.save(self.path, self.arm.name, self.camera, self.points, self.part)
+        self.save()
         how = {"belt": " (벨트로 계산)", "belt-dir": " (벨트 방향 재기)"}.get(point.get("source"), "")
         self.term.say("점 %d%s: 픽셀 (%d, %d) → 팔 X %.2f Y %.2f Z %.2f  저장 %s" % (
             len(self.points), how, u, v, p["x"], p["y"], p["z"], self.path.name))
@@ -309,7 +312,7 @@ class Calib(at.Teleop):
             self.term.say("먼저 잡은 팔 좌표 취소")
         elif self.points:
             gone = self.points.pop()
-            ac.save(self.path, self.arm.name, self.camera, self.points, self.part)
+            self.save()
             self.term.say("마지막 점 지움: 픽셀 (%d, %d). 남은 점 %d개" % (gone["u"], gone["v"], len(self.points)))
         else:
             self.term.say("지울 점이 없다")
@@ -347,7 +350,11 @@ class Calib(at.Teleop):
             self.term.say(got)
             return
         name, u, v = got
-        x, y = ac.pixel_to_arm(f, u, v)
+        try:
+            x, y, side = ac.pick_xy({"fit": f, "center_tol_mm": self.center_tol}, u, v)
+        except ValueError as exc:
+            self.term.say(str(exc))
+            return
         if not ac.trusted(f, x, y):
             self.term.say("블럭이 보정한 범위 밖이다(X %.1f Y %.1f). 그 근처에 점을 더 모은다" % (x, y))
             return
@@ -358,8 +365,9 @@ class Calib(at.Teleop):
             return
         self.move_to = dict(self.status["pose"], x=x, y=y, z=z)
         loo = "-" if f["loo_max_mm"] is None else "%.1f" % f["loo_max_mm"]
-        self.term.say("%s (%d, %d) 위로 간다: X %.1f Y %.1f Z %.1f (한 점 뺀 오차 최대 %s mm)."
-                      " 팔 주변이 비었으면 y, 아니면 아무 키" % (name, u, v, x, y, z, loo))
+        center = "" if side is None else " 벨트 중앙선 위로(물건 가운데 %+.1f mm)." % side
+        self.term.say("%s (%d, %d) 위로 간다: X %.1f Y %.1f Z %.1f (한 점 뺀 오차 최대 %s mm).%s"
+                      " 팔 주변이 비었으면 y, 아니면 아무 키" % (name, u, v, x, y, z, loo, center))
 
     def go(self, target):
         if self.stopped():
@@ -528,11 +536,13 @@ class Calib(at.Teleop):
         if vec is None:
             self.term.say("벨트 방향을 재지 못했다. 두 점의 벨트 위치 차이가 너무 작다")
             return
-        scale = (vec[0] ** 2 + vec[1] ** 2) ** 0.5
-        self.term.say("벨트 방향: 벨트 1 mm에 팔 X %+.3f Y %+.3f (거리 %.3f mm)" % (vec[0], vec[1], scale))
+        raw = ac.measured_belt_vector(self.points)
+        scale = (raw[0] ** 2 + raw[1] ** 2) ** 0.5
+        self.term.say("벨트 방향: 벨트 D 1에 팔 X %+.3f Y %+.3f. 컵으로 잰 거리는 %.3f mm이고, 벨트로 계산하는 점은"
+                      " D 1 = %g mm로 계산한다" % (vec[0], vec[1], scale, ac.BELT_MM_PER_D))
         if not BELT_SCALE_OK[0] <= scale <= BELT_SCALE_OK[1]:
-            self.term.say("벨트 1 mm에 팔이 %.2f mm 움직였다. 1에서 많이 벗어나 컵을 댄 자리가 틀렸을 수 있다."
-                          " e로 이 점을 지우고 다시 잰다" % scale)
+            self.term.say("컵으로 잰 거리가 %.2f mm로 %g에서 많이 벗어났다. 두 번 가운데 한 번 컵을 비켜 댔을 수 있다"
+                          "(방향도 그만큼 틀어진다). e로 이 점을 지우고 다시 잰다" % (scale, ac.BELT_MM_PER_D))
         self.term.say("팔을 화면 밖으로 치운 뒤 v → 같은 벨트 키 → y로 이 줄을 훑는다")
 
     def end_belt(self, msg):
@@ -606,15 +616,20 @@ class Calib(at.Teleop):
         return "%s %s" % (self.arm.name, text)
 
 
-def start_camera(cam, script):
-    """카메라 스크립트를 올린다. 앞 스크립트를 멈추면 보드가 다시 켜지니 그동안 기다린다."""
+def start_camera(cam, script, camera=None):
+    """카메라 스크립트를 올린다. 앞 스크립트를 멈추면 보드가 다시 켜지니 그동안 기다린다.
+    camera(cam1 …)를 주면 그 카메라의 상수를 config/camera.json에서 바꿔 넣는다(camera_params.py)."""
+    import camera_params
     from camera_link import REBOOT_WAIT
     cam.stop()
     deadline = time.time() + REBOOT_WAIT
     while time.time() < deadline:
         cam.read_stdout()
         time.sleep(0.05)
-    cam.exec(strip_comments(script.read_text(encoding="utf-8")))
+    text, notes = camera_params.prepare(script, camera)
+    for note in notes:
+        print(note)
+    cam.exec(text)
     # IDE 화면 전송은 끈다. 블럭 자리만 읽으면 되고, 켜 두면 보드가 프레임마다 JPEG를 만든다.
     cam.streaming(False)
 
@@ -646,6 +661,7 @@ def run_ros(args, cfg, path, points, camera):
         with Terminal() as term:
             tele = Calib(cfg, arms, args.arm, term, blocks, path, camera, points, args.part)
             tele.belt_opts = belt_opts(args)
+            tele.center_tol = args.center
             term.say("보정 %s ↔ %s, 점 %d개로 시작 (%s). 컨트롤러 노드를 거친다 (cell.sh)" % (
                 args.arm, camera, len(points), path.name))
             term.say(CALIB_HELP)
@@ -688,10 +704,14 @@ def main():
     ap.add_argument("--part", default="", help="부품 이름(cyl, poly …). 집는 높이가 다른 부품마다 보정 파일을 나눈다")
     ap.add_argument("--ros", action="store_true", help="포트·카메라 대신 cell.sh로 띄운 컨트롤러 노드와 /blocks를 쓴다")
     ap.add_argument("--detect", choices=sorted(BOARD_SCRIPTS), default="block",
-                    help="block: 다섯 색 블럭(camera-ros.py), obj: 벨트보다 밝은 물건(camera-obj.py)")
+                    help="block: 다섯 색 블럭(camera-ros.py), obj: 벨트보다 밝은 물건(camera-obj.py), "
+                         "color: 색으로 찾는 부품(camera-color.py)")
     ap.add_argument("--belt-step", type=float, default=BELT_STEP_MM, help="벨트로 훑기(v) 한 칸 mm")
     ap.add_argument("--belt-dir", type=float, default=BELT_DIR_MM, help="벨트 방향을 잴 때 옮기는 mm")
     ap.add_argument("--belt-max", type=float, default=BELT_MAX_MM, help="벨트로 훑기 한 줄 최대 mm")
+    ap.add_argument("--center", type=float, default=None,
+                    help="벨트 중앙 집기 허용 mm. 무거운 원기둥처럼 가운데를 잡아야 하는 부품에 준다. "
+                         "집을 때 벨트 중앙선 위로 옮겨 잡고, 이보다 벗어나면 집지 않는다. 보정 파일에 남고, 0이면 끈다")
     args = ap.parse_args()
     for name in ("belt_step", "belt_dir", "belt_max"):
         if not 0 < getattr(args, name) <= 200:
@@ -724,6 +744,21 @@ def main():
     path = ac.calib_path(args.arm, camera, args.part)
     old = None if args.new else ac.load(path)
     points = list(old["points"]) if old else []
+    if args.center is None and old:
+        args.center = old.get("center_tol_mm")   # 주지 않으면 보정 파일에 있던 값을 이어 쓴다
+    if args.center is not None and not 0 <= args.center <= 30:
+        print("--center는 0~30 mm다: %g" % args.center)
+        return 1
+    if args.center == 0:
+        args.center = None
+    refreshed = ac.refresh_belt_points(points) if old else 0
+    if old and (old.get("center_tol_mm") != args.center or refreshed or ac.summarize(points) != old.get("fit")):
+        # 점을 더 모으지 않고 끝내도 바뀐 설정·계산이 집는 쪽(arm_cmd.py)에 닿게 바로 쓴다
+        ac.save(path, args.arm, camera, points, args.part, args.center)
+        if refreshed:
+            print("벨트로 계산한 점 %d개를 벨트 D 1 = %g mm로 다시 계산했다" % (refreshed, ac.BELT_MM_PER_D))
+        print("보정 파일을 지금 계산으로 다시 썼다 (%s, 벨트 중앙 집기 %s)" % (
+            path.name, "끔" if args.center is None else "허용 %g mm" % args.center))
 
     if args.ros:
         return run_ros(args, cfg, path, points, camera)
@@ -749,10 +784,11 @@ def main():
         blocks = Blocks(cam, term.say)
         tele = Calib(cfg, arms, args.arm, term, blocks, path, args.camera, points, args.part)
         tele.belt_opts = belt_opts(args)
+        tele.center_tol = args.center
         tele.roi = board_roi(board_script)
         try:
             term.say("카메라에 %s를 올린다. 노출을 잡을 때까지 몇 초 걸린다" % board_script.name)
-            start_camera(cam, board_script)
+            start_camera(cam, board_script, args.camera)
             term.say("보정 %s ↔ %s, 점 %d개로 시작 (%s)" % (args.arm, args.camera, len(points), path.name))
             term.say(CALIB_HELP)
             term.say(at.HELP)

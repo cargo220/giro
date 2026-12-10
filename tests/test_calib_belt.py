@@ -10,7 +10,7 @@ import mirobot as mb
 from tests.fake_mirobot import FakeClock, FakeSerial
 
 # 가짜 셀: 벨트 +1 mm에 부품이 팔 좌표로 BELT 만큼 움직이고, 카메라는 팔 (x, y)를 아래 식으로 본다.
-BELT = (0.2, -0.98)           # 벨트가 팔 축과 조금 비스듬하다
+BELT = (0.6, -0.8)            # 벨트 D 1 mm에 부품이 팔 좌표로 움직이는 양(길이 1). 벨트가 팔 축과 비스듬하다
 PX_PER_MM = 1.9
 
 
@@ -71,7 +71,9 @@ class World:
         return [] if isinstance(got, str) else [got]
 
 
-class BeltCalibTest(unittest.TestCase):
+class BeltHarness(unittest.TestCase):
+    """가짜 셀과 보정 도구를 만들고, 사람이 하는 일(컵 대기, 키)을 흉내 내는 도우미. 시험은 아래 클래스에 있다."""
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.world = World()
@@ -136,6 +138,8 @@ class BeltCalibTest(unittest.TestCase):
                 break
             self.finish_belt()
 
+
+class BeltCalibTest(BeltHarness):
     def test_full_flow_two_lines(self):
         self.tele.roi = None                               # 범위 끝에서 멈추지 않게 해 한 줄을 끝까지 훑는다
         self.teach_here()
@@ -249,13 +253,73 @@ class BeltCalibTest(unittest.TestCase):
         self.assertIn("직선", self.term.said[-1])
 
     def test_stops_before_roi_edge(self):
-        self.tele.roi = (0, 0, 320, 175)
+        self.tele.roi = (0, 0, 320, 215)
         self.teach_here()
         self.measure_direction()
         self.sweep()
         self.assertIn("측정 범위 끝", self.term.said[-1])
         last = self.tele.points[-1]
-        self.assertLess(last["v"], 175 - ca.BELT_EDGE_PX)
+        self.assertLessEqual(last["v"], 215 - ca.BELT_EDGE_PX)
+        self.assertGreater(len([p for p in self.tele.points if p["source"] == "belt"]), 1)
+
+
+class CenterPickTest(BeltHarness):
+    """벨트 중앙 집기: 벨트 방향을 잰 놓임이 중앙선이 되고, 집을 때 옆 위치를 그 선 위로 옮긴다."""
+
+    def calibrate(self):
+        self.tele.roi = None
+        self.teach_here()                                   # 벨트 가운데에 둔 원기둥(150, -180)
+        self.measure_direction()
+        self.sweep()
+        self.world.place(160.0, -150.0)                     # 옆으로 10 mm 옮긴 둘째 줄
+        self.teach_here()
+        self.sweep(",")
+        return ac.summarize(self.tele.points)
+
+    def test_center_line_is_first_placement(self):
+        f = self.calibrate()
+        line = f["center_line"]
+        self.assertAlmostEqual(line["x"], 150.0, places=3)
+        self.assertAlmostEqual(line["y"], -180.0, places=3)
+        n = (BELT[0] ** 2 + BELT[1] ** 2) ** 0.5
+        self.assertAlmostEqual(line["dx"], BELT[0] / n, places=5)
+        self.assertAlmostEqual(line["dy"], BELT[1] / n, places=5)
+
+    def test_o_snaps_to_center_line_and_refuses_far(self):
+        self.calibrate()
+        self.tele.center_tol = 5.0
+        self.world.d += 0.0
+        # 중앙선에서 옆으로 3 mm 비킨 원기둥: 벨트 방향 위치는 따라가고 옆은 중앙선 위로
+        n = (BELT[0] ** 2 + BELT[1] ** 2) ** 0.5
+        ux, uy = BELT[0] / n, BELT[1] / n
+        along = 20.0
+        cx, cy = 150.0 + along * ux, -180.0 + along * uy
+        self.world.place(cx - 3.0 * uy, cy + 3.0 * ux)
+        self.set_status(pose=(100.0, -100.0, 150.0))
+        self.tele.busy_until = 0.0
+        self.tele.on_key("o")
+        self.assertIsNotNone(self.tele.move_to)
+        self.assertAlmostEqual(self.tele.move_to["x"], cx, delta=0.8)
+        self.assertAlmostEqual(self.tele.move_to["y"], cy, delta=0.8)
+        self.assertIn("중앙선", self.term.said[-1])
+        self.tele.on_key("n")                               # y가 아니면 가지 않는다
+        # 8 mm 비키면 집지 않는다
+        self.world.place(cx - 8.0 * uy, cy + 8.0 * ux)
+        self.tele.on_key("o")
+        self.assertIsNone(self.tele.move_to)
+        self.assertIn("벗어났다", self.term.said[-1])
+
+    def test_without_center_follows_part(self):
+        self.calibrate()
+        n = (BELT[0] ** 2 + BELT[1] ** 2) ** 0.5
+        ux, uy = BELT[0] / n, BELT[1] / n
+        px, py = 150.0 + 20.0 * ux - 3.0 * uy, -180.0 + 20.0 * uy + 3.0 * ux
+        self.world.place(px, py)
+        self.set_status(pose=(100.0, -100.0, 150.0))
+        self.tele.busy_until = 0.0
+        self.tele.on_key("o")
+        self.assertAlmostEqual(self.tele.move_to["x"], px, delta=0.8)
+        self.assertAlmostEqual(self.tele.move_to["y"], py, delta=0.8)
 
 
 class SerialIntegrationTest(unittest.TestCase):
@@ -335,6 +399,40 @@ class SerialIntegrationTest(unittest.TestCase):
 
 
 class HelperTest(unittest.TestCase):
+    LINE_CALIB = {"fit": {"model": "similarity", "matrix": [[1, 0, 0], [0, 1, 0], [0, 0, 1]],
+                          "center_line": {"x": 0.0, "y": 0.0, "dx": 1.0, "dy": 0.0}},
+                  "center_tol_mm": 5.0}
+
+    def test_pick_xy_snaps_and_refuses(self):
+        x, y, side = ac.pick_xy(self.LINE_CALIB, 40.0, 3.0)
+        self.assertEqual((x, y), (40.0, 0.0))
+        self.assertAlmostEqual(side, 3.0)
+        with self.assertRaises(ValueError) as ctx:
+            ac.pick_xy(self.LINE_CALIB, 40.0, -6.0)
+        self.assertIn("6.0 mm", str(ctx.exception))
+        plain = {"fit": self.LINE_CALIB["fit"]}
+        self.assertEqual(ac.pick_xy(plain, 40.0, 3.0), (40.0, 3.0, None))
+        no_line = {"fit": {"matrix": [[1, 0, 0], [0, 1, 0], [0, 0, 1]], "center_line": None}, "center_tol_mm": 5.0}
+        with self.assertRaises(ValueError):
+            ac.pick_xy(no_line, 1.0, 1.0)
+
+    def test_save_keeps_center_tol(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "c.json"
+            ac.save(path, "arm2", "cam1", [], "cyl", 5.0)
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["center_tol_mm"], 5.0)
+            ac.save(path, "arm2", "cam1", [], "cyl")
+            self.assertNotIn("center_tol_mm", json.loads(path.read_text(encoding="utf-8")))
+
+    def test_arm_cmd_pick_spec_uses_center(self):
+        import arm_cmd
+        notes = []
+        spec = arm_cmd.pick_spec("물건", {}, [("OBJ", 40, 3)], self.LINE_CALIB, 85.0, "line1", notes)
+        self.assertEqual((spec["x"], spec["y"], spec["z"]), (40.0, 0.0, 85.0))
+        self.assertIn("중앙선", notes[0])
+        with self.assertRaises(ValueError):
+            arm_cmd.pick_spec("물건", {}, [("OBJ", 40, 9)], self.LINE_CALIB, 85.0, "line1")
+
     def test_line_predict(self):
         seen = [(0.0, 100.0, 50.0), (10.0, 100.0, 69.0), (20.0, 100.0, 88.0)]
         u, v = ca.line_predict(seen, 30.0)
@@ -345,15 +443,43 @@ class HelperTest(unittest.TestCase):
     def test_belt_vector_needs_direction_point(self):
         pts = [{"x": 1.0, "y": 2.0, "d": 0.0, "source": "manual"}]
         self.assertIsNone(ca.belt_vector(pts))
-        pts.append({"x": 7.0, "y": -27.4, "d": 30.0, "source": "belt-dir",
+        # 컵으로 잰 거리가 벨트 30 mm에 34.5 mm(1.15배)여도, 계산에는 방향만 쓰고 거리는 D 1 = 1 mm다
+        pts.append({"x": 1.0 + 30 * 0.69, "y": 2.0 - 30 * 0.92, "d": 30.0, "source": "belt-dir",
                     "belt_from": {"x": 1.0, "y": 2.0, "z": 80.0, "d": 0.0}})
+        mx, my = ac.measured_belt_vector(pts)
+        self.assertAlmostEqual(mx, 0.69)
+        self.assertAlmostEqual(my, -0.92)
         vx, vy = ca.belt_vector(pts)
-        self.assertAlmostEqual(vx, 0.2)
-        self.assertAlmostEqual(vy, -0.98)
+        self.assertAlmostEqual(vx, 0.6)
+        self.assertAlmostEqual(vy, -0.8)
+
+    def test_refresh_belt_points(self):
+        ref = {"x": 0.0, "y": 0.0, "z": 80.0, "d": 0.0}
+        pts = [dict(ref, u=100, v=100, source="manual"),
+               {"x": 0.0, "y": -23.0, "z": 80.0, "d": 20.0, "u": 100, "v": 126, "source": "belt-dir", "belt_from": ref},
+               {"x": 0.0, "y": -28.75, "z": 80.0, "d": 25.0, "u": 100, "v": 133, "source": "belt", "belt_from": ref}]
+        self.assertEqual(ac.refresh_belt_points(pts), 1)       # 예전 계산(1.15배)으로 넣은 벨트 점을 고친다
+        self.assertAlmostEqual(pts[2]["y"], -25.0)
+        self.assertEqual(pts[1]["y"], -23.0)                  # 사람이 잡은 점은 그대로 둔다
+        self.assertEqual(ac.refresh_belt_points(pts), 0)
+
+    def test_collinear_points_use_similarity(self):
+        # 한 줄(u가 거의 같다)에 원근이 조금 있는 점들: 아핀·호모그래피가 한 점 뺀 오차로 이겨도 쓰지 않는다
+        pts = []
+        for k in range(8):
+            v = 140 + 9 * k
+            pts.append({"u": 194 + k % 2, "v": v, "x": 22.7 + (v - 140) * 0.78 * (1 + 0.002 * (v - 140)),
+                        "y": -195.0, "z": 76.6})
+        f = ac.summarize(pts)
+        self.assertEqual(f["model"], "similarity")
+        self.assertLess(f["spread_px"], ac.MIN_SPREAD_PX)
+        # 두 줄을 20 mm(약 26 px) 벌리면 다른 방식도 고를 수 있다
+        wide = pts + [dict(p, u=p["u"] + 26, y=p["y"] + 20.0) for p in pts]
+        self.assertGreaterEqual(ac.summarize(wide)["spread_px"], ac.MIN_SPREAD_PX)
 
     def test_board_roi(self):
         self.assertEqual(ca.board_roi(ca.BOARD_SCRIPTS["block"]), (118, 66, 142, 136))
-        self.assertEqual(ca.board_roi(ca.BOARD_SCRIPTS["obj"]), (95, 102, 182, 101))
+        self.assertEqual(ca.board_roi(ca.BOARD_SCRIPTS["obj"]), (95, 152, 182, 83))
 
 
 if __name__ == "__main__":
