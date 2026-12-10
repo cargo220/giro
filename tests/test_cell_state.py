@@ -8,6 +8,9 @@ from cell_core import CellController
 from tests.fake_mirobot import FakeClock, FakeSerial
 from tests.test_cell_core import run
 from tests.test_cell_jobs import CALIB, S
+from tests import temp_cell_state  # noqa: E402
+
+setUpModule, tearDownModule = temp_cell_state()
 
 POSE = {"x": 150.0, "y": 120.0, "z": 70.0, "a": 0.0, "b": 0.0, "c": 0.0}
 POSES = {"pick_cyl": {"pose": dict(POSE, x=170.0)}, "roller": {"pose": dict(POSE, x=130.0, z=86.0)},

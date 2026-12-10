@@ -5,6 +5,9 @@ import conveyor
 from cell_core import CellController
 from tests.fake_mirobot import FakeClock, FakeSerial
 from tests.test_cell_jobs import CALIB, POSES, S
+from tests import temp_cell_state  # noqa: E402
+
+setUpModule, tearDownModule = temp_cell_state()
 
 TICK = 0.05
 

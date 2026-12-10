@@ -16,6 +16,9 @@ import calib_arm
 from cell_core import CellController
 from tests.test_cell_jobs import CALIB, POSES, S
 from tests.test_cell_node import POSES_NODE, RealClock, RecSerial, wait
+from tests import temp_cell_state  # noqa: E402
+
+setUpModule, tearDownModule = temp_cell_state()
 
 POSE = {"x": 220.0, "y": 0.0, "z": 150.0, "a": 0.0, "b": 0.0, "c": 0.0}
 

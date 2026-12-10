@@ -17,6 +17,9 @@ except ImportError:
 from cell_core import CellController
 from tests.fake_mirobot import FakeSerial
 from tests.test_cell_jobs import CALIB, POSES, S
+from tests import temp_cell_state  # noqa: E402
+
+setUpModule, tearDownModule = temp_cell_state()
 
 POSES_NODE = dict(POSES, poly_drop={"pose": dict(POSES["rework"]["pose"], x=170.0), "belt": "line2"})
 
