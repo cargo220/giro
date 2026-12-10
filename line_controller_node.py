@@ -36,6 +36,25 @@
 #   공백(약 6초)과 block_bridge가 스크립트를 다시 올리는 공백(15초 + 켜기)을 견디고, camera_give_up_sec 넘으면 자동을 끈다.
 #   카메라 줄이 안 올 때는 자동을 켜지 않는다(끊기기 전 추적으로 정렬 자리를 고르지 않게).
 #
+# 앞 끝으로 세우기 (align_on: lead)
+#   부품은 화면 끝에서 들어와 한동안 일부만 보인다. 보이는 부분의 가운데는 실제 부품보다 덜 움직여서, 가운데로 맞추면
+#   벨트를 조금씩 여러 번(25 → 16 → 7 → 2 mm) 끊어 옮겼다(2026-12-10 현장, 영역 세로 83 px에 부품 70~80 px).
+#   앞 끝(벨트가 부품을 보내는 쪽 끝, 둘레 사각형의 그쪽 변)은 들어오자마자 다 보이고 벨트와 1:1로 움직인다.
+#   그래서 앞 끝을 lead_target에 세운다. 공급은 앞 끝이 approach_px 안에 올 때까지 이어 돌고, 정렬은 대개 한 번이다.
+#   부품이 다 들어온 자리에서 서니 모양 값도 잘리지 않는다. 카메라 줄에 bx·by(둘레 사각형 꼭짓점)가 없으면 가운데로 맞춘다.
+#
+# 롤러 검사 (roller_inspect: true, line1)
+#   벨트가 롤러를 돌리니, 롤러 위 원기둥을 검사하려면 벨트가 움직여야 하고 부품을 집으려면 서야 한다. 벨트를 쓸데없이
+#   세우지 않게(2026-12-10 Lee) 두 일을 같은 움직임으로 한다.
+#   - 롤러 위 원기둥(cell_state.roller_occupied)이 생기면 검사를 시작한다. 그때부터 벨트 위치 D가 닿은 가장 큰 값과
+#     가장 작은 값의 차이가 rev_mm(벨트 113.1 mm = 원기둥 한 바퀴) + rev_margin_mm가 되면 한 바퀴를 다 본 것이다.
+#     앞으로 간 뒤 뒤로 오면 겹친 만큼은 새 각도가 아니라서 그냥 더하지 않는다. 중간에 서도 선 자리부터 잇는다.
+#   - 검사 중에는 부품이 없어도 공급을 이어 돌린다(공급 시간 제한을 쓰지 않는다). 부품이 오면 그때만 서서 집게 한다.
+#   - line/reverse(True)가 오면(정렬 자리에 선 원기둥을 롤러가 차서 못 집음, arm_cmd.py sort loop) 벨트를 뒤로 돌려
+#     한 바퀴를 채운다. 뒤로 가면 부품이 롤러에서 멀어져 안전하다. 다 채우거나 reverse_max_mm를 가면 다시 공급한다.
+#     기다리던 원기둥은 같이 뒤로 갔다가 다시 정렬 자리에 온다.
+#   - 진행은 line/inspect(JSON)로 낸다: active, done, range_mm, need_mm, reversing.
+#
 # 구독  /blocks String, /conveyor/position Float32, /conveyor/moving Bool, /line/auto Bool, /line/arm_busy Bool
 # 발행  /conveyor/speed Int32, /conveyor/move Float32
 #       /line/state   String  "manual" "feed" "align" "hold 2" 같은 상태, 바뀔 때와 1초마다
@@ -53,6 +72,9 @@ from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rcl_interfaces.msg import ParameterDescriptor
 from std_msgs.msg import Bool, Float32, Int32, String
+
+import cell_state
+import part_shapes
 
 BLOCK_RE = re.compile(r"([A-Z]+)@(-?\d+),(-?\d+)")
 
@@ -102,6 +124,23 @@ class LineController(Node):
         # 공급 중 이 시간 동안 블럭이 하나도 안 보이면 벨트를 세운다. 못 본 블럭을 끝으로 밀어내지 않는다.
         self.feed_timeout_sec = float(p("feed_timeout_sec", 30.0))
         start_auto = bool(p("auto", False))
+        # 무엇을 세울 자리에 맞추나: center(덩어리 가운데를 center_x·y에) 또는 lead(앞 끝을 lead_target에)
+        self.align_on = str(p("align_on", "center"))
+        if self.align_on not in ("center", "lead"):
+            raise ValueError("align_on은 center 또는 lead다: %r" % (self.align_on,))
+        self.lead_target = float(p("lead_target", 0.0))
+        self.lead_warned = False
+        # 롤러 검사(위 머리 주석)
+        self.roller_inspect = bool(p("roller_inspect", False))
+        self.rev_mm = float(p("rev_mm", 113.1))
+        self.rev_margin_mm = float(p("rev_margin_mm", 10.0))
+        self.reverse_max_mm = float(p("reverse_max_mm", 160.0))
+        self.state_path = str(p("state_path", "")) or None
+        self.roller_occ = None          # 마지막으로 읽은 roller_occupied(None이면 아직 안 읽음)
+        self.roller_read_at = 0.0
+        self.insp = None                # 검사 중이면 {"d_min", "d_max", "done"}
+        self.reverse_req = False
+        self.reverse_from = None
 
         self.tracks = {}
         self.next_id = 1
@@ -140,17 +179,20 @@ class LineController(Node):
         self.move_pub = self.create_publisher(Float32, "conveyor/move", 10)
         self.state_pub = self.create_publisher(String, "line/state", 10)
         self.targets_pub = self.create_publisher(String, "line/targets", 10)
+        self.inspect_pub = self.create_publisher(String, "line/inspect", 10)
         self.create_subscription(String, "blocks", self.on_blocks, 10)
         self.create_subscription(Float32, "conveyor/position", self.on_position, 10)
         self.create_subscription(Bool, "conveyor/moving", self.on_moving, 10)
         self.create_subscription(Int32, "conveyor/state", self.on_belt_speed, 10)
         self.create_subscription(Bool, "line/auto", self.on_auto, 10)
         self.create_subscription(Bool, "line/arm_busy", self.on_arm_busy, 10)
+        self.create_subscription(Bool, "line/reverse", self.on_reverse, 10)
         self.create_timer(0.05, self.tick)
         self.get_logger().info(
-            "라인 제어: 축 %s, %.2f px/mm, 중앙 (%.0f, %.0f), 카메라 쪽 D%s"
+            "라인 제어: 축 %s, %.2f px/mm, 중앙 (%.0f, %.0f), 카메라 쪽 D%s, %s"
             % (self.axis, self.px_per_mm, self.center[0], self.center[1],
-               "-" if self.camera_dir < 0 else "+"))
+               "-" if self.camera_dir < 0 else "+",
+               "앞 끝을 %s %.0f에 세움" % (self.axis, self.lead_target) if self.align_on == "lead" else "가운데를 세움"))
 
     # ── 입력 ──────────────────────────────────────────────
 
@@ -166,6 +208,9 @@ class LineController(Node):
     def on_auto(self, msg):
         self.set_auto(msg.data)
 
+    def on_reverse(self, msg):
+        self.reverse_req = bool(msg.data)
+
     def on_arm_busy(self, msg):
         self.arm_busy = bool(msg.data)
         self.arm_busy_at = time.time()
@@ -173,8 +218,30 @@ class LineController(Node):
     def on_blocks(self, msg):
         now = time.time()
         self.last_blocks = now
-        found = [(c, float(x), float(y)) for c, x, y in BLOCK_RE.findall(msg.data)]
+        if self.align_on == "lead":
+            found = self.lead_points(msg.data)
+        else:
+            found = [(c, float(x), float(y)) for c, x, y in BLOCK_RE.findall(msg.data)]
         self.match(found, now)
+
+    def travel(self):
+        """공급할 때 부품이 벨트 방향 축에서 움직이는 쪽(+1이면 값이 커진다)."""
+        return 1 if self.px_per_mm * self.camera_dir > 0 else -1
+
+    def lead_points(self, text):
+        """물건마다 (이름, x, y)를 내되 벨트 방향 좌표는 앞 끝이다(둘레 사각형 bx·by·w·h). 값이 없으면 가운데."""
+        out = []
+        for o in part_shapes.parse(text):
+            x, y, sh = float(o["u"]), float(o["v"]), o["shape"]
+            if self.axis == "y" and "by" in sh and "h" in sh:
+                y = sh["by"] if self.travel() < 0 else sh["by"] + sh["h"] - 1
+            elif self.axis == "x" and "bx" in sh and "w" in sh:
+                x = sh["bx"] if self.travel() < 0 else sh["bx"] + sh["w"] - 1
+            elif not self.lead_warned:
+                self.lead_warned = True
+                self.get_logger().warn("카메라 줄에 둘레 사각형(bx·by)이 없어 앞 끝 대신 가운데로 맞춘다. 카메라 스크립트를 본다")
+            out.append((o["name"], x, y))
+        return out
 
     # ── 추적 ──────────────────────────────────────────────
 
@@ -221,7 +288,17 @@ class LineController(Node):
     def remaining(self, a):
         # 중앙까지 남은 px. 카메라 쪽으로 오는 방향이 +다. 음수면 중앙을 지나쳤다.
         travel = 1 if self.px_per_mm * self.camera_dir > 0 else -1
-        return (self.along(*self.center) - a) * travel
+        return (self.target() - a) * travel
+
+    def target(self):
+        """세울 자리(벨트 방향 축 px). 앞 끝으로 세우면 lead_target, 아니면 center의 그 축 값."""
+        return self.lead_target if self.align_on == "lead" else self.along(*self.center)
+
+    def group_value(self, values):
+        """덩어리 블럭들의 벨트 방향 값 하나. 가운데로 세우면 양 끝의 가운데, 앞 끝으로 세우면 가장 앞선 값."""
+        if self.align_on == "lead":
+            return min(values) if self.travel() < 0 else max(values)
+        return (min(values) + max(values)) / 2
 
     def clusters(self):
         tracks = list(self.tracks.values())
@@ -240,8 +317,7 @@ class LineController(Node):
 
     def cluster_center(self, group):
         # 덩어리 양 끝의 가운데. 블럭 수가 아니라 덩어리 전체가 중앙에 오게 한다.
-        values = [self.along(px, py) for _t, px, py in group]
-        return (min(values) + max(values)) / 2
+        return self.group_value([self.along(px, py) for _t, px, py in group])
 
     def lead_cluster(self):
         groups = self.clusters()
@@ -296,6 +372,16 @@ class LineController(Node):
             self.send_speed(self.camera_dir * self.feed_speed)
         elif state == "manual":
             self.want_speed = None
+            self.reverse_from = None
+        elif state == "reverse":
+            self.reverse_req = False
+            if self.reverse_from is None:
+                self.reverse_from = self.belt_d
+            self.send_speed(-self.camera_dir * self.feed_speed)
+            insp = self.insp or {}
+            have = (insp.get("d_max") or 0.0) - (insp.get("d_min") or 0.0)
+            self.get_logger().info("롤러 검사가 남아(%.0f/%.0f mm) 벨트를 뒤로 돌린다. 부품은 롤러에서 멀어진다"
+                                   % (have, self.rev_mm + self.rev_margin_mm))
         elif state == "align":
             self.send_speed(0)
             self.align_tries = 0
@@ -319,6 +405,9 @@ class LineController(Node):
         if self.pending_auto and self.belt_d is not None and not self.camera_silent(now):
             self.pending_auto = False
             self.set_auto(True)
+        if self.roller_inspect:
+            self.watch_roller(now)
+            self.track_inspection(now)
         if self.state != "manual":
             self.keep_speed(now)
             if self.arm_pause(now):
@@ -332,15 +421,73 @@ class LineController(Node):
                 self.feed_since = now
             if self.lead_in_zone():
                 self.enter("align")
-            elif now - self.feed_since > self.feed_timeout_sec:
+            elif now - self.feed_since > self.feed_timeout_sec and not self.inspecting():
                 self.get_logger().warn("%.0f초 동안 블럭이 안 보여 벨트를 세운다. a로 다시 켠다" % self.feed_timeout_sec)
                 self.send_speed(0)
                 self.enter("manual")
         elif self.state == "align":
             self.step_align(now)
         elif self.state == "hold":
-            self.step_hold(now)
+            if self.reverse_req and self.inspecting():
+                self.enter("reverse")
+            else:
+                self.step_hold(now)
+        elif self.state == "reverse":
+            self.step_reverse(now)
         self.report()
+
+    # ── 롤러 검사 ─────────────────────────────────────────
+
+    def inspecting(self):
+        """롤러 위 원기둥을 아직 한 바퀴 다 보지 못했으면 True."""
+        return self.insp is not None and not self.insp["done"]
+
+    def watch_roller(self, now):
+        """cell_state의 roller_occupied를 0.5초마다 읽어, 원기둥이 올라오면 검사를 시작하고 비면 끝낸다."""
+        if now - self.roller_read_at < 0.5:
+            return
+        self.roller_read_at = now
+        occ = cell_state.load(self.state_path)["roller_occupied"]
+        if occ == self.roller_occ:
+            return
+        self.roller_occ = occ
+        if occ:
+            self.insp = {"d_min": self.belt_d, "d_max": self.belt_d, "done": False}
+            self.get_logger().info("롤러에 원기둥이 있다. 벨트가 %.0f mm(한 바퀴 + 여유) 돌 때까지 검사한다"
+                                   % (self.rev_mm + self.rev_margin_mm))
+        else:
+            if self.insp is not None:
+                self.get_logger().info("롤러가 비었다. 검사를 끝낸다")
+            self.insp = None
+        self.report(force=True)
+
+    def track_inspection(self, now):
+        if not self.inspecting() or self.belt_d is None:
+            return
+        insp = self.insp
+        insp["d_min"] = self.belt_d if insp["d_min"] is None else min(insp["d_min"], self.belt_d)
+        insp["d_max"] = self.belt_d if insp["d_max"] is None else max(insp["d_max"], self.belt_d)
+        if insp["d_max"] - insp["d_min"] >= self.rev_mm + self.rev_margin_mm:
+            insp["done"] = True
+            self.get_logger().info("롤러 위 원기둥을 한 바퀴 다 돌렸다(벨트 %.1f mm)" % (insp["d_max"] - insp["d_min"]))
+            if self.state == "feed":
+                self.feed_since = now          # 공급 시간 제한은 지금부터 센다
+            self.report(force=True)
+
+    def step_reverse(self, now):
+        far = (self.belt_d is not None and self.reverse_from is not None
+               and abs(self.belt_d - self.reverse_from) >= self.reverse_max_mm)
+        if self.inspecting() and not far:
+            return
+        self.send_speed(0)
+        if far and self.inspecting():
+            self.get_logger().warn("벨트를 뒤로 %.0f mm 돌려도 한 바퀴를 못 채웠다. 다시 공급한다" % self.reverse_max_mm)
+        else:
+            self.get_logger().info("뒤로 돌려 검사를 마쳤다. 다시 공급해 기다리던 부품을 정렬 자리로 가져온다")
+        self.reverse_from = None
+        # 뒤로 간 부품들의 추적은 화면 밖으로 나가 끊겼다. 새로 본다.
+        self.tracks = {}
+        self.enter("feed")
 
     def arm_pause(self, now):
         """팔이 이 라인 앞에서 일하는 중이거나 막 끝났으면 벨트를 세우고 판단을 미룬다. 미루는 중이면 True."""
@@ -365,7 +512,7 @@ class LineController(Node):
         # 팔과 들고 간 부품이 남긴 추적을 버리고 새로 본다. 세웠던 부품을 집어 갔으면 hold가 비어 다음 부품으로 간다.
         self.tracks = {}
         self.get_logger().info("팔 작업이 끝나 라인을 다시 본다(%s)" % self.state)
-        if self.state in ("feed", "align"):
+        if self.state in ("feed", "align", "reverse"):
             self.enter(self.state)
         else:
             self.report(force=True)
@@ -379,7 +526,7 @@ class LineController(Node):
             gap = now - self.camera_gap_since
             self.camera_gap_since = None
             self.get_logger().info("카메라 줄이 다시 온다(%.1f초 끊김). 하던 일을 잇는다(%s)" % (gap, self.state))
-            if self.state in ("feed", "align"):
+            if self.state in ("feed", "align", "reverse"):
                 self.enter(self.state)
             else:
                 self.report(force=True)
@@ -412,7 +559,7 @@ class LineController(Node):
         n = min(counts) if counts else 0
         if not values or len(values) < len(group):
             return None, n
-        return (min(values) + max(values)) / 2, n
+        return self.group_value(values), n
 
     def step_align(self, now):
         # 벨트가 다 서고 settle_sec 지난 뒤의 검출 align_samples장의 가운데값으로 잰다.
@@ -445,8 +592,8 @@ class LineController(Node):
         if self.align_gain is not None:
             gain = self.align_gain
         if abs(rem) <= self.tolerance_px:
-            self.get_logger().info("정렬 끝: 중심 %s %.1f px (목표 %.0f, 차이 %+.1f px, 검출 %d장)" % (
-                self.axis, center, self.along(*self.center), -rem, n))
+            self.get_logger().info("정렬 끝: %s %s %.1f px (목표 %.0f, 차이 %+.1f px, 검출 %d장)" % (
+                "앞 끝" if self.align_on == "lead" else "중심", self.axis, center, self.target(), -rem, n))
             self.enter("hold")
             return
         if self.align_tries >= self.max_align:
@@ -505,6 +652,18 @@ class LineController(Node):
             text += " (팔 작업 대기)"
         if self.camera_silent(now):
             text += " (카메라 끊김)"
+        if self.insp is not None:
+            insp = self.insp
+            have = (insp["d_max"] - insp["d_min"]) if insp["d_min"] is not None else 0.0
+            need = self.rev_mm + self.rev_margin_mm
+            text += " 검사 끝" if insp["done"] else " 검사 %.0f/%.0f mm" % (have, need)
+            self.inspect_pub.publish(String(data=json.dumps({
+                "active": True, "done": insp["done"], "range_mm": round(have, 1), "need_mm": need,
+                "reversing": self.state == "reverse"})))
+        elif self.roller_inspect:
+            self.inspect_pub.publish(String(data=json.dumps({"active": False, "done": False, "range_mm": 0.0,
+                                                             "need_mm": self.rev_mm + self.rev_margin_mm,
+                                                             "reversing": False})))
         self.state_pub.publish(String(data=text))
 
 

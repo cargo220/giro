@@ -191,5 +191,151 @@ class CameraGapTest(unittest.TestCase):
         self.assertFalse(n.pending_auto)                        # 끄면 미뤄 둔 자동 켜기도 지운다
 
 
+
+@unittest.skipUnless(HAVE_ROS, "rclpy를 불러올 수 없다")
+class LeadAlignTest(unittest.TestCase):
+    """앞 끝으로 세우기: 일부만 보이는 부품도 앞 끝(둘레 사각형 위 변)은 벨트와 1:1로 움직인다(2026-12-10 끊어 움직임)."""
+
+    def setUp(self):
+        import line_controller_node as lc
+        rclpy.init()
+        n = self.node = lc.LineController()
+        n.axis, n.px_per_mm, n.camera_dir = "y", -1.28, 1          # 부품은 v가 작아지는 쪽(롤러 쪽)으로 간다
+        n.center, n.align_on, n.lead_target, n.approach_px = (199.0, 193.0), "lead", 155.0, 12.0
+        n.belt_d = 0.0
+
+    def tearDown(self):
+        self.node.destroy_node()
+        rclpy.shutdown()
+
+    def test_lead_point_is_top_edge(self):
+        n = self.node
+        # 화면 아래 끝(234)에 걸려 위쪽 40 px만 보이는 부품: 가운데 v 214, 앞 끝 by 195
+        pts = n.lead_points("RED@198,214;px=1500;w=69;h=40;bx=164;by=195")
+        self.assertEqual(pts, [("RED", 198.0, 195.0)])
+        self.assertEqual(n.remaining(195.0), 40.0)                     # 앞 끝이 155까지 40 px 남았다
+        self.assertEqual(n.lead_points("OBJ@198,214"), [("OBJ", 198.0, 214.0)])   # 꼭짓점이 없으면 가운데
+        n.camera_dir = -1                                              # 반대로 가면 앞 끝은 아래 변
+        self.assertEqual(n.lead_points("RED@198,174;w=69;h=40;bx=164;by=155")[0][2], 194.0)
+
+    def test_feed_runs_until_lead_is_near(self):
+        n = self.node
+        n.on_blocks(type("M", (), {"data": "RED@198,214;w=69;h=40;bx=164;by=195"})())
+        self.assertFalse(n.lead_in_zone())                             # 일부만 보여도 공급을 이어 간다(예전엔 여기서 섰다)
+        n.on_blocks(type("M", (), {"data": "RED@198,195;w=69;h=80;bx=164;by=165"})())
+        self.assertTrue(n.lead_in_zone())                              # 앞 끝이 10 px 앞: 멈추고 한 번 맞춘다
+        self.assertEqual(n.group_value([165.0, 170.0]), 165.0)        # 두 덩어리면 가장 앞선 끝
+
+    def test_center_mode_unchanged(self):
+        n = self.node
+        n.align_on = "center"
+        self.assertEqual(n.target(), 193.0)
+        self.assertEqual(n.group_value([180.0, 200.0]), 190.0)
+
+
+
+@unittest.skipUnless(HAVE_ROS, "rclpy를 불러올 수 없다")
+class RollerInspectTest(unittest.TestCase):
+    """롤러 검사: 원기둥이 롤러에 있는 동안 벨트를 이어 돌리고, 막히면 뒤로 돌려 한 바퀴를 채운다(2026-12-10 Lee)."""
+
+    def setUp(self):
+        import tempfile
+        from pathlib import Path
+        import cell_state
+        import line_controller_node as lc
+        self.cs = cell_state
+        self.tmp = tempfile.TemporaryDirectory()
+        self.path = Path(self.tmp.name) / "cell_state.json"
+        rclpy.init()
+        n = self.node = lc.LineController()
+        n.axis, n.px_per_mm, n.camera_dir, n.feed_speed = "y", -1.28, 1, 30
+        n.roller_inspect, n.state_path, n.rev_mm, n.rev_margin_mm, n.reverse_max_mm = True, str(self.path), 113.1, 10.0, 160.0
+        n.belt_d, n.last_blocks = 0.0, 1e12
+        self.sent = []
+
+        def send_speed(value):
+            self.sent.append(value)
+            n.want_speed = value
+        n.send_speed = send_speed
+
+    def tearDown(self):
+        self.node.destroy_node()
+        rclpy.shutdown()
+        self.tmp.cleanup()
+
+    def roller(self, full, now):
+        self.cs.set_roller(full, "시험", self.path)
+        self.node.roller_read_at = 0.0
+        self.node.watch_roller(now)
+
+    def test_counts_range_not_sum(self):
+        n = self.node
+        self.roller(True, 1.0)
+        self.assertTrue(n.inspecting())
+        for d in (50.0, 20.0, 0.0):                      # 앞으로 50 갔다가 뒤로 0까지: 범위 50
+            n.belt_d = d
+            n.track_inspection(2.0)
+        self.assertEqual(n.insp["d_max"] - n.insp["d_min"], 50.0)
+        n.belt_d = -74.0                                 # 뒤로 더 가서 범위 124 → 한 바퀴(113.1) + 여유(10) 넘음
+        n.track_inspection(3.0)
+        self.assertTrue(n.insp["done"])
+        self.assertFalse(n.inspecting())
+        self.roller(False, 4.0)
+        self.assertIsNone(n.insp)
+
+    def test_feed_keeps_rotating_while_inspecting(self):
+        n = self.node
+        self.roller(True, 1.0)
+        n.enter("feed")
+        n.feed_since = -100.0                            # 공급 시간 제한(30초)을 넘겼어도
+        n.tick()
+        self.assertEqual(n.state, "feed")                # 검사 중이면 이어 돈다
+        n.insp["done"] = True
+        n.feed_since = -100.0
+        n.tick()
+        self.assertEqual(n.state, "manual")              # 검사가 끝나면 원래대로 선다
+
+    def test_reverse_until_one_turn(self):
+        n = self.node
+        self.roller(True, 1.0)
+        n.belt_d = 40.0                                  # 앞으로 40 mm 돈 뒤 원기둥이 정렬 자리에 섰다
+        n.track_inspection(1.5)
+        n.state, n.hold_ids = "hold", {1}
+        n.reverse_req = True
+        n.tick()
+        self.assertEqual(n.state, "reverse")
+        self.assertEqual(self.sent[-1], -30)             # 뒤로(공급 반대)
+        self.assertFalse(n.reverse_req)
+        n.tracks = {1: object()}
+        n.belt_d = -60.0                                 # 범위 100: 아직
+        n.track_inspection(2.0)
+        n.step_reverse(2.0)
+        self.assertEqual(n.state, "reverse")
+        n.belt_d = -84.0                                 # 범위 124: 다 봤다
+        n.track_inspection(3.0)
+        n.step_reverse(3.0)
+        self.assertEqual(n.state, "feed")                # 다시 공급해 기다리던 원기둥을 가져온다
+        self.assertEqual(self.sent[-2:], [0, 30])
+        self.assertEqual(n.tracks, {})
+
+    def test_reverse_limit(self):
+        n = self.node
+        self.roller(True, 1.0)
+        n.state, n.hold_ids, n.reverse_req = "hold", {1}, True
+        n.tick()
+        n.belt_d = -161.0
+        n.step_reverse(2.0)                              # 한도를 넘으면 검사 중이어도 멈추고 공급
+        self.assertEqual(n.state, "feed")
+
+    def test_no_reverse_when_done(self):
+        n = self.node
+        self.roller(True, 1.0)
+        n.insp["done"] = True
+        n.state, n.hold_ids, n.reverse_req = "hold", {1}, True
+        n.tracks = {1: type("T", (), {"id": 1, "color": "BLUE", "x": 198.0, "y": 181.0})()}
+        n.tick()
+        self.assertEqual(n.state, "hold")                # 다 봤으면 뒤로 돌 일이 없다
+
+
 if __name__ == "__main__":
     unittest.main()
