@@ -14,6 +14,10 @@
 #   1. camera-ros.py를 보드에 올려 실행하고, 노출이 잠길 때까지 기다린다.
 #   2. print() 줄 가운데 "BLOCKS ..."만 /blocks로 낸다. 나머지 줄은 로그로 남긴다.
 #   3. IDE 화면에 가던 프레임(테두리와 이름이 그려진 것)을 /camera/image_raw로 낸다.
+#   4. 보드 스크립트가 죽으면(Traceback·REPL 배너, BLOCKS가 restart_silent_sec 넘게 없음) 같은 글을 다시 올린다.
+#      2026-12-10 cam1 셀에서 "Frame capture has timed out"으로 멈춰 라인이 선 적이 있다(board_watch.py).
+#      10분에 다섯 번 넘게 다시 올리면 그만두고 오류 로그를 남긴다. restart:=false로 끈다.
+#   5. 처음 열 때 실패하면 3초 뒤 다시 연다(세 번까지). 버전 답이 없으면 장치 이름으로 방식을 고른다(camera_link.py).
 # 발행
 #   /blocks            std_msgs/String     "RED@160,120 BLUE@80,90", 블럭이 없으면 ""
 #   /camera/image_raw  sensor_msgs/Image   rgb8, 보드에서 받는 대로
@@ -29,23 +33,32 @@ from rclpy.node import Node
 from sensor_msgs.msg import Image
 from std_msgs.msg import String
 
-from board_script import strip_comments
+import camera_params
+from board_watch import BoardWatch
 from camera_link import REBOOT_WAIT, find_camera_port, open_camera
 
 PREFIX = "BLOCKS"
 # 이 시간 동안 BLOCKS 줄이 없으면 카메라 스크립트가 멈춘 것으로 본다.
 SILENT_SEC = 2.0
+# 처음 열 때 실패하면(버전 답 없음·앞 프로그램이 포트를 덜 놓음) 이만큼 기다렸다 다시 연다. 이 횟수까지.
+OPEN_TRIES = 3
+OPEN_WAIT = 3.0
 
 
 class BlockBridge(Node):
     def __init__(self):
         super().__init__("block_bridge")
         # 경로, config/devices.json의 카메라 이름(cam1 …), auto(한 대일 때만)를 받는다.
-        port = find_camera_port(self.declare_parameter("port", "auto").value)
+        port_arg = self.declare_parameter("port", "auto").value
+        port = find_camera_port(port_arg)
         protocol = self.declare_parameter("protocol", "auto").value
         script = self.declare_parameter(
             "script", str(Path(__file__).with_name("camera-ros.py"))).value
         self.frame_id = self.declare_parameter("frame_id", "camera").value
+        self.restart = bool(self.declare_parameter("restart", True).value)
+        self.watch = BoardWatch(silent_sec=float(self.declare_parameter("restart_silent_sec", 15.0).value))
+        self.now = time.time
+        self.gave_up_logged = False
         self.blocks_pub = self.create_publisher(String, "blocks", 10)
         self.image_pub = self.create_publisher(Image, "camera/image_raw", 1)
         self.buf = ""
@@ -54,15 +67,30 @@ class BlockBridge(Node):
         self.last_line = None
         self.last_error = 0.0
 
-        self.cam, _ = open_camera(port, protocol, self.get_logger())
+        for attempt in range(1, OPEN_TRIES + 1):
+            try:
+                self.cam, _ = open_camera(port, protocol, self.get_logger())
+                break
+            except Exception as exc:
+                if attempt == OPEN_TRIES:
+                    raise
+                self.get_logger().warn("카메라를 열지 못했다(%d/%d): %s. %.0f초 뒤 다시 연다"
+                                       % (attempt, OPEN_TRIES, exc, OPEN_WAIT))
+                time.sleep(OPEN_WAIT)
         self.cam.stop()
         deadline = time.time() + REBOOT_WAIT
         while time.time() < deadline:
             self.cam.read_stdout()
             time.sleep(0.05)
         # 원문을 그대로 올리면 H7 힙이 모자라 MemoryError가 난다. 주석을 빼고 올린다.
-        self.cam.exec(strip_comments(Path(script).read_text(encoding="utf-8")))
+        # 카메라마다 다른 상수(노출 주기·게인·밝기 조절)는 config/camera.json에서 바꿔 넣는다(camera_params.py).
+        text, notes = camera_params.prepare(script, camera_params.camera_name(port_arg))
+        for note in notes:
+            self.get_logger().info(note)
+        self.board_text = text
+        self.cam.exec(text)
         self.cam.streaming(True)
+        self.watch.started(self.now())
         self.get_logger().info("카메라 %s에서 %s 실행" % (port, Path(script).name))
         self.create_timer(0.02, self.poll)
 
@@ -74,7 +102,9 @@ class BlockBridge(Node):
             if time.time() - self.last_error > 1.0:
                 self.last_error = time.time()
                 self.get_logger().warn("카메라 응답 오류: %s" % exc)
+            self.check_board()
             return
+        self.check_board()
         if self.last_line is None:
             return
         if time.time() - self.last_line > SILENT_SEC and not self.silent:
@@ -93,10 +123,40 @@ class BlockBridge(Node):
         if frame is not None:
             self.publish_frame(frame)
 
+    def check_board(self):
+        """보드 스크립트가 죽었으면 다시 올린다."""
+        if not self.restart:
+            return
+        reason = self.watch.should_restart(self.now())
+        if reason:
+            self.restart_script(reason)
+        elif self.watch.gave_up and not self.gave_up_logged:
+            self.gave_up_logged = True
+            self.get_logger().error("카메라 스크립트를 10분 안에 여러 번 다시 올려도 살아나지 않아 그만둔다. "
+                                    "케이블·전원을 보고 노드를 다시 띄운다")
+        elif not self.watch.gave_up:
+            self.gave_up_logged = False
+
+    def restart_script(self, reason):
+        self.get_logger().warn("카메라 스크립트를 다시 올린다: %s" % reason)
+        try:
+            self.cam.stop()
+            deadline = time.time() + REBOOT_WAIT
+            while time.time() < deadline:
+                self.cam.read_stdout()
+                time.sleep(0.05)
+            self.cam.exec(self.board_text)
+            self.cam.streaming(True)
+        except Exception as exc:
+            self.get_logger().error("카메라 스크립트를 다시 올리지 못했다: %s" % exc)
+        self.buf = ""
+        self.watch.started(self.now())
+
     def on_line(self, line):
         if not line:
             return
         if not line.startswith(PREFIX):
+            self.watch.on_line(line, self.now())
             # 노출 판단, 색 측정값, 오류는 보드가 찍은 그대로 로그에 남긴다.
             if "Traceback" in line or "Error" in line:
                 self.get_logger().error("카메라: %s" % line)
@@ -107,6 +167,7 @@ class BlockBridge(Node):
                 self.get_logger().info("카메라: %s" % line)
             return
         self.last_line = time.time()
+        self.watch.on_blocks(self.now())
         if self.silent:
             self.silent = False
             self.get_logger().info("BLOCKS 줄 다시 받음")

@@ -63,7 +63,8 @@ def generate_launch_description():
         DeclareLaunchArgument("cam_port", default_value="",
                               description="OpenMV 포트(경로나 장치 이름). 비우면 라인의 카메라"),
         DeclareLaunchArgument("detect", default_value="block",
-                              description="block: 다섯 색 블럭(camera-ros.py), obj: 벨트보다 밝은 물건(camera-obj.py)"),
+                              description="block: 다섯 색 블럭(camera-ros.py), obj: 벨트보다 밝은 물건(camera-obj.py), "
+                                          "color: 색으로 찾는 부품(camera-color.py)"),
         DeclareLaunchArgument("image_view", default_value="true",
                               description="rqt_image_view로 카메라 화면을 띄울지"),
         DeclareLaunchArgument("speed", default_value="40",

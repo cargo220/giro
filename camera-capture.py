@@ -18,10 +18,12 @@ import sensor
 import binascii
 
 # 차례로 돌며 찍는다. 둘 이상이면 노출을 바꿀 때마다 SETTLE_FRAMES를 버린다.
-# 링 띠가 잘리지 않는 노출과 도장 색이 직선 구간에 드는 노출을 번갈아 남길 때 쓴다.
-EXPOSURES_US = (7500,)
-# 게인과 채널은 camera-ros.py와 같은 값으로 잠근다. 색 판별과 같은 조건으로 찍기 위해서다.
-GAIN_DB = 24.0
+# 기본은 찾기와 같은 8333 µs(형광등 한 주기)다. 주기의 정수배가 아니면 장마다 밝기가 흔들린다.
+# 8333 µs·0 dB에서 노란 몸체와 링 띠가 세 채널 가운데 가장 낮은 값으로 갈린다
+# (docs/superpowers/specs/2026-12-10-camera-exposure-design.md).
+EXPOSURES_US = (8333,)
+# 게인과 채널은 찾기 스크립트와 같은 값으로 잠근다(config/camera.json). 찾기와 같은 조건으로 찍기 위해서다.
+GAIN_DB = 0.0
 RGB_GAIN_DB = (64.4, 60.0, 63.7)
 SETTLE_FRAMES = 5
 # 바이트 순서를 맞춰 볼 자리. 화면 네 귀퉁이 근처다.
@@ -31,8 +33,9 @@ sensor.reset()
 sensor.set_pixformat(sensor.RGB565)
 sensor.set_framesize(sensor.QVGA)
 sensor.skip_frames(time=2000)
+# 게인 → 노출 → 게인 순서로 잠근다. 처음 게인을 고정할 때 노출이 자동 값으로 돌아가고, 노출을 고정하면
+# 게인이 0 dB로 돌아가서다(2026-12-10 cam1). 노출을 바꿀 때마다 게인을 다시 넣는다.
 sensor.set_auto_gain(False, gain_db=GAIN_DB)
-sensor.skip_frames(time=200)
 try:
     sensor.set_auto_whitebal(False, rgb_gain_db=RGB_GAIN_DB)
 except Exception:
@@ -42,6 +45,7 @@ sensor.skip_frames(time=200)
 
 index = 0
 sensor.set_auto_exposure(False, exposure_us=EXPOSURES_US[index])
+sensor.set_auto_gain(False, gain_db=GAIN_DB)
 skip = SETTLE_FRAMES
 seq = 0
 
@@ -66,4 +70,5 @@ while True:
     if len(EXPOSURES_US) > 1:
         index = (index + 1) % len(EXPOSURES_US)
         sensor.set_auto_exposure(False, exposure_us=EXPOSURES_US[index])
+        sensor.set_auto_gain(False, gain_db=GAIN_DB)
         skip = SETTLE_FRAMES

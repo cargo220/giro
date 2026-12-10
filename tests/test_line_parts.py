@@ -39,6 +39,8 @@ class LinePartsTest(unittest.TestCase):
         nodes = {n["name"]: n for n in line_parts.describe("line1", dict(OPTS, detect="obj"), DEV, ARMS)}
         script = dict(nodes["block_bridge_line1"]["params"])["script"]
         self.assertTrue(script.endswith("camera-obj.py"))
+        nodes = {n["name"]: n for n in line_parts.describe("line1", dict(OPTS, detect="color"), DEV, ARMS)}
+        self.assertTrue(dict(nodes["block_bridge_line1"]["params"])["script"].endswith("camera-color.py"))
         with self.assertRaises(RuntimeError):
             line_parts.describe("line1", dict(OPTS, detect="x"), DEV, ARMS)
 

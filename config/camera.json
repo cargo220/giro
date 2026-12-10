@@ -1,0 +1,31 @@
+{
+  "mains_hz": 60,
+  "note": "카메라 스크립트 상수를 카메라마다 바꿔 넣는다(camera_params.py). 노출은 형광등 주기의 정수배(EXPOSURE_PERIODS)로만 쓴다. 게인은 게인 → 노출 → 게인 순서로 넣는다(노출을 고정하면 0 dB로, 처음 게인을 고정하면 노출이 자동 값으로 돌아간다). 찾기와 반사 검사를 8333 µs·0 dB 한 설정으로 한다(반사는 노랑·빨강에서 확인, 파랑·초록은 판정 기준을 부품마다 정해야 함)(docs/superpowers/specs/2026-12-10-camera-exposure-design.md). AUTO_GAIN은 끈다.",
+  "scripts": {
+    "camera-obj.py": {
+      "defaults": {
+        "EXPOSURE_PERIODS": 1,
+        "GAIN_DB": 0.0,
+        "AUTO_GAIN": false
+      },
+      "cam1": {},
+      "cam2": {}
+    },
+    "camera-color.py": {
+      "defaults": {
+        "EXPOSURE_PERIODS": 1,
+        "GAIN_DB": 0.0,
+        "AUTO_GAIN": false
+      },
+      "cam1": {},
+      "cam2": {}
+    },
+    "camera-capture.py": {
+      "defaults": {
+        "GAIN_DB": 0.0
+      },
+      "cam1": {},
+      "cam2": {}
+    }
+  }
+}

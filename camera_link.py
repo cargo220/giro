@@ -31,6 +31,35 @@ def find_camera_port(value="auto"):
     return devices.resolve("camera", value)
 
 
+BY_ID = "/dev/serial/by-id"
+
+
+def port_names(port, by_id=BY_ID):
+    """포트의 이름들: 준 경로와, 같은 장치를 가리키는 /dev/serial/by-id 이름들. 장치 종류가 이름에 들어 있다."""
+    names = [str(port)]
+    real = os.path.realpath(str(port))
+    try:
+        for entry in os.listdir(str(by_id)):
+            link = os.path.join(str(by_id), entry)
+            if os.path.realpath(link) == real:
+                names.append(link)
+    except OSError:
+        pass
+    return names
+
+
+def guess_protocol(port, fw, by_id=BY_ID):
+    """펌웨어 버전으로 방식을 고른다. 답이 없으면(앞 스크립트가 덜 멈춤 등) 장치 이름으로 고른다.
+    H7 4.4.2는 OpenMV, RT1062는 MicroPython으로 잡힌다. 둘 다 아니면 예전처럼 new다.
+    2026-12-10 cam2(H7)가 버전에 답하지 못해 new로 붙으려다 'Resync failed'로 노드가 죽었다."""
+    if fw is not None:
+        return "legacy" if tuple(fw[:2]) <= LEGACY_MAX_FW else "new"
+    names = " ".join(port_names(port, by_id))
+    if "OpenMV_OpenMV_Virtual_Comm_Port" in names:
+        return "legacy"
+    return "new"
+
+
 def open_camera(port, protocol, logger):
     """(카메라, 펌웨어 버전)을 돌려준다. 버전을 묻지 않았거나 답이 없으면 None이다."""
     fw = None
@@ -41,8 +70,17 @@ def open_camera(port, protocol, logger):
         while fw is None and time.time() < deadline:
             time.sleep(0.5)
             fw = read_fw_version(port)
-        protocol = "legacy" if fw is not None and tuple(fw[:2]) <= LEGACY_MAX_FW else "new"
-        logger.info("펌웨어 %s, %s 방식" % (".".join(map(str, fw)) if fw else "모름", protocol))
+        protocol = guess_protocol(port, fw)
+        logger.info("펌웨어 %s, %s 방식%s" % (".".join(map(str, fw)) if fw else "모름", protocol,
+                                          "" if fw else "(장치 이름으로 고름)"))
     cam = LegacyCamera(port) if protocol == "legacy" else Camera(port)
-    cam.connect()
+    try:
+        cam.connect()
+    except Exception:
+        # 다시 시도할 때 포트가 잡혀 있지 않게 닫는다.
+        try:
+            cam.disconnect()
+        except Exception:
+            pass
+        raise
     return cam, fw

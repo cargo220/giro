@@ -46,7 +46,8 @@ def generate_launch_description():
         DeclareLaunchArgument("belt_mode", default_value="exbox",
                               description="exbox(다기능 컨트롤러 D축) 또는 ms4220(RS485 직결)"),
         DeclareLaunchArgument("detect", default_value="block",
-                              description="block: 다섯 색 블럭(camera-ros.py), obj: 벨트보다 밝은 물건(camera-obj.py)"),
+                              description="block: 다섯 색 블럭(camera-ros.py), obj: 벨트보다 밝은 물건(camera-obj.py), "
+                                          "color: 색으로 찾는 부품(camera-color.py)"),
     ]
     return LaunchDescription(args + [OpaqueFunction(function=cell_actions)])
 

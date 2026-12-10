@@ -8,7 +8,8 @@ sys.path.insert(0, str(ROOT))
 import devices  # noqa: E402  저장소 폴더를 경로에 넣은 뒤에 불러온다
 import mirobot  # noqa: E402
 
-CAMERA_SCRIPTS = {"block": "camera-ros.py", "obj": "camera-obj.py"}
+# block 다섯 색 블럭, obj 벨트보다 밝은 물건, color 벨트 색에서 벗어난 빨강·파랑·초록·노랑 부품(보라 없음)
+CAMERA_SCRIPTS = {"block": "camera-ros.py", "obj": "camera-obj.py", "color": "camera-color.py"}
 # describe()가 받는 opts 키. 런치 인자 이름과 같다.
 OPT_KEYS = ("belt_mode", "belt_port", "address", "pause_sec", "auto", "camera", "cam_port",
             "image_view", "arms", "detect")
@@ -40,7 +41,7 @@ def describe(line_name, opts, devices_cfg=None, arms_cfg=None):
     if opts["camera"] == "true":
         detect = opts.get("detect", "block")
         if detect not in CAMERA_SCRIPTS:
-            raise RuntimeError("detect는 block이나 obj다: %s" % detect)
+            raise RuntimeError("detect는 %s 가운데 하나다: %s" % ("·".join(CAMERA_SCRIPTS), detect))
         nodes.append({"name": "block_bridge_" + line_name, "script": "block_bridge_node.py", "namespace": ns,
                       "params": [("port", opts.get("cam_port") or line["camera"]),
                                  ("script", str(ROOT / CAMERA_SCRIPTS[detect]))],
