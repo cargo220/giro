@@ -1,19 +1,30 @@
 # line_controller_node.py 파라미터. axis·px_per_mm·center는 calibrate_belt.py가 다시 쓴다.
-# axis·px_per_mm는 2026-10-29 실습 셀에서 calibrate_belt.py로 잰 값이다(D +10 mm → y +18 px).
+# 2026-12-10 2차 시연 배치(line1 = 롤러가 얹힌 가로 벨트, ctrl2 + cam1, 물건 찾기 detect:=obj)로 다시 맞췄다.
+# 원기둥을 매번 같은 자리에 세우고, 팔은 그 자리에서 저장한 자세(pick_cyl)로 집는다(카메라 → 팔 보정을 쓰지 않는다).
+#   - axis·px_per_mm: 그날 보정할 때 원기둥이 벨트 D −50에 화면 v +64 px 움직였다(v 140 → 204) → −1.28 px/mm.
+#     (예전 값 +1.8은 2026-10-29 블럭·옛 카메라 높이에서 잰 것이다.)
+#   - camera_direction: 부품은 화면 아래(롤러 반대편)에서 들어와 롤러 쪽으로 간다. 공급은 D+다(Lee 확인).
+#   - center: 부품을 세울 자리. 물건 찾는 영역(y 152~235, 롤러 밑 밝은 띠를 뺌) 가운데인 v 193이다(2026-12-10 Lee 결정).
+#     처음에는 165, 그다음 163(pick_cyl을 가르친 자리)이었는데, 띠 가까이에서는 부품과 띠가 붙거나 얇은 곳이 빠져 영역을
+#     띠 아래로 내리면서 이 자리도 옮겼다. 그래서 pick_cyl·ref는 이 자리에서 다시 가르친다. u 199는 벨트 가운데.
 line_controller:
   ros__parameters:
     axis: "y"                 # 벨트 방향이 화면의 어느 축인지
-    px_per_mm: 1.8          # D 1 mm에 그 축이 움직이는 px, 부호 포함
-    camera_direction: -1    # 카메라 쪽으로 보내는 D 부호. 음수가 카메라 쪽이다
-    center_x: 189.0         # camera-ros.py SEARCH_ROI 가운데
-    center_y: 134.0
+    px_per_mm: -1.28        # D 1 mm에 그 축이 움직이는 px, 부호 포함
+    camera_direction: 1     # 공급(부품을 세울 자리로 보내는) D 부호. 이 배치는 D+가 롤러 쪽이다
+    center_x: 199.0         # 원기둥을 세울 자리(벨트 가운데)
+    center_y: 193.0
     feed_speed: 30          # 공급 속도 0~100. 30이면 12 mm/s
     approach_px: 40.0       # 덩어리 중심이 중앙에서 이만큼 앞에 오면 세우고 정렬한다
-    tolerance_px: 5.0       # 정렬 허용 오차
-    max_align: 3            # 정렬 이동을 최대 몇 번 보낼지
+    tolerance_px: 1.0       # 정렬 허용 오차. 1 px ≈ 0.8 mm. 집는 자리를 고정 자세(pick_cyl)로 쓰니 세우는 자리가 곧 집는 정확도다
+    max_align: 6            # 정렬 이동을 최대 몇 번 보낼지
+    align_samples: 6        # 정렬 잴 때 모으는 검출 수. 그 가운데값을 쓴다(한 장은 1 px씩 흔들린다)
+    align_sample_sec: 1.5   # 검출을 모으는 최대 시간. 모자라면 있는 만큼으로 잰다
     cluster_gap_px: 45.0    # 블럭 중심끼리 이보다 가까우면 한 덩어리
     match_px: 30.0          # 예측 위치와 이보다 가까우면 같은 블럭(ID)
     lost_sec: 1.0           # 이 시간 못 보면 블럭이 없어진 것으로 본다
     clear_sec: 1.0          # 세운 덩어리를 다 치우고 이만큼 지나면 다음 덩어리로 간다
-    settle_sec: 0.4         # 벨트가 선 뒤 이만큼 기다렸다 잰다
+    settle_sec: 0.6         # 벨트가 선 뒤 이만큼 기다렸다 잰다. 공급 속도에서 선 원기둥이 흔들림을 멈추게 0.4에서 늘렸다
     feed_timeout_sec: 30.0  # 공급 중 이 시간 동안 블럭이 안 보이면 벨트를 세우고 수동으로 돌아간다
+    camera_silent_sec: 1.0     # /blocks 줄이 이만큼 안 오면 카메라가 멈춘 것으로 보고 벨트를 세워 기다린다
+    camera_give_up_sec: 40.0   # 이만큼 넘게 안 오면 자동을 끈다(보드 센서 다시 켜기 약 6초, 스크립트 다시 올리기 15초 + 켜기)

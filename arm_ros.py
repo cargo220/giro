@@ -217,11 +217,13 @@ class RosBlocks:
     def __init__(self, link, namespace=""):
         self._blocks = calib_arm.Blocks(None, lambda s: None)
         self._queue = deque()
+        self.lines = 0      # 받은 줄 수. 0이면 카메라가 멈춘 것이다(물건이 없어도 줄은 온다)
         topic = ("/%s/blocks" % namespace.strip("/")) if namespace else "/blocks"
         link.node.create_subscription(String, topic, lambda m: self._queue.append((time.time(), m.data)), 10)
 
     def poll(self):
         while self._queue:
+            self.lines += 1
             now, text = self._queue.popleft()
             self._blocks.add(text, now)
 

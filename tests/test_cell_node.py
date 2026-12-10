@@ -138,6 +138,18 @@ class CellNodeTest(unittest.TestCase):
                               and abs(s["pose"]["x"] - 203.67) < 0.01, t0)
         self.assertAlmostEqual(state["pose"]["x"], 198.67 + 5.0, places=1)
 
+    def test_line_busy_while_job_or_hold(self):
+        # 자동 라인에 "팔 작업 중"을 알리는 값: 이 컨트롤러 팔의 작업이나 다른 팔의 벨트 잡기
+        self.assertFalse(self.node2.line_busy())
+        self.ctrl2.hold("arm1")
+        self.assertTrue(self.node2.line_busy())
+        self.ctrl2.release("arm1")
+        self.assertFalse(self.node2.line_busy())
+        with mock.patch.object(self.ctrl1, "arm_state", return_value={"job": {"id": "x", "op": "pick_place"}}):
+            self.assertTrue(self.node1.line_busy())
+        with mock.patch.object(self.ctrl1, "arm_state", return_value={"job": None}):
+            self.assertFalse(self.node1.line_busy())
+
     def test_bad_json_reports_format(self):
         t0 = time.time()
         self.pub("/arm1/cmd", String, "not json")

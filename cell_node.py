@@ -20,6 +20,8 @@
 #   conveyor/state     std_msgs/Int32    보드가 받아들인 마지막 속도, 1초마다와 바뀔 때
 #   conveyor/position  std_msgs/Float32  D축 위치(mm), 0.1초마다
 #   conveyor/moving    std_msgs/Bool     벨트 이동이 남았는지, 0.1초마다
+#   line/arm_busy      std_msgs/Bool     이 컨트롤러의 팔이 작업 중이거나 다른 팔이 이 벨트를 잡고 있는지, 0.1초마다.
+#                                        line_controller_node.py가 받아 그동안 자동 정렬·공급을 멈춘다
 # 팔(절대 이름, 팔이 있을 때)
 #   /<arm>/cmd    구독 String JSON {"id", "op", ...}. 깨졌거나 id·op가 없으면 done에 "명령 형식"
 #   /<arm>/state  발행 String JSON(arm_state()), 0.2초마다
@@ -70,6 +72,7 @@ class CellNode(Node):
         self.state_pub = self.create_publisher(Int32, "conveyor/state", 10)
         self.position_pub = self.create_publisher(Float32, "conveyor/position", 10)
         self.moving_pub = self.create_publisher(Bool, "conveyor/moving", 10)
+        self.arm_busy_pub = self.create_publisher(Bool, "line/arm_busy", 10)
         self.create_subscription(Int32, "conveyor/speed", self.on_speed, 10)
         self.create_subscription(Empty, "conveyor/stop", self.on_stop, 10)
         self.create_subscription(Empty, "conveyor/home", self.on_home, 10)
@@ -159,6 +162,17 @@ class CellNode(Node):
         if position is not None:
             self.position_pub.publish(Float32(data=float(position)))
         self.moving_pub.publish(Bool(data=bool(self.controller.moving)))
+        self.arm_busy_pub.publish(Bool(data=self.line_busy()))
+
+    def line_busy(self):
+        """이 라인 앞에서 팔이 일하는 중인가. 이 컨트롤러의 팔이 작업 중이거나, 다른 팔이 이 벨트를 잡고 있으면 True.
+        그동안 자동 라인이 팔이 들고 가는 부품을 새 부품으로 보고 벨트를 움직이지 않게 한다(2026-12-10)."""
+        try:
+            if self.arm and self.controller.arm_state().get("job") is not None:
+                return True
+            return bool(self.controller.hold_state().get("held_by"))
+        except Exception:
+            return False
 
     def on_blocks(self, msg):
         seeing = bool(msg.data.strip())

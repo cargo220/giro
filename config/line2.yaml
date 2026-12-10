@@ -1,11 +1,13 @@
 # 두 번째 라인(line2)의 line_controller_node.py 파라미터. config/devices.json의 lines.line2가 이 파일을 쓴다.
-# axis·px_per_mm·center는 line1 값을 그대로 옮겨 둔 것이다. 카메라2와 벨트2를 놓은 뒤
-# python3 calibrate_belt.py --line line2로 다시 잰다.
+# axis·px_per_mm·center는 아직 재지 않았다. 카메라2와 벨트2를 놓은 뒤 python3 calibrate_belt.py --line line2로 잰다.
+# 2026-12-10까지 이 파일은 셀에 들어가지 않았다(이름공간 /line2라 --params-file 키가 안 맞음, launch/line_parts.py).
+# 그동안 노드 기본값(축 x, 1.0 px/mm, 중앙 189·134, 카메라 쪽 D-)으로 돌았으니, 고치면서 그 값을 그대로 적었다.
+# 공급 방향만 Lee 요청으로 뒤집었다(camera_direction −1 → 1).
 line_controller:
   ros__parameters:
-    axis: "y"                 # 벨트 방향이 화면의 어느 축인지
-    px_per_mm: 1.8          # D 1 mm에 그 축이 움직이는 px, 부호 포함
-    camera_direction: -1    # 카메라 쪽으로 보내는 D 부호. 음수가 카메라 쪽이다
+    axis: "x"                 # 벨트 방향이 화면의 어느 축인지(재지 않음, 그동안 돌던 기본값)
+    px_per_mm: 1.0          # D 1 mm에 그 축이 움직이는 px, 부호 포함(재지 않음, 그동안 돌던 기본값)
+    camera_direction: 1     # 자동(a)으로 공급할 때 벨트를 돌리는 D 부호. 2026-12-10 Lee 요청으로 −1에서 뒤집었다
     center_x: 189.0         # camera-ros.py SEARCH_ROI 가운데
     center_y: 134.0
     feed_speed: 30          # 공급 속도 0~100. 30이면 12 mm/s
@@ -18,3 +20,5 @@ line_controller:
     clear_sec: 1.0          # 세운 덩어리를 다 치우고 이만큼 지나면 다음 덩어리로 간다
     settle_sec: 0.4         # 벨트가 선 뒤 이만큼 기다렸다 잰다
     feed_timeout_sec: 30.0  # 공급 중 이 시간 동안 블럭이 안 보이면 벨트를 세우고 수동으로 돌아간다
+    camera_silent_sec: 1.0     # /blocks 줄이 이만큼 안 오면 카메라가 멈춘 것으로 보고 벨트를 세워 기다린다
+    camera_give_up_sec: 40.0   # 이만큼 넘게 안 오면 자동을 끈다(보드 센서 다시 켜기 약 6초, 스크립트 다시 올리기 15초 + 켜기)

@@ -17,6 +17,7 @@ import time
 import serial
 
 import cell_jobs
+import cell_state
 import conveyor
 import mirobot as mb
 
@@ -72,10 +73,13 @@ class _Wire:
 
 
 class CellController:
-    def __init__(self, ser, line, arm, load_cfg, load_poses, load_calib, clock=time.time, sleep=time.sleep):
+    def __init__(self, ser, line, arm, load_cfg, load_poses, load_calib, clock=time.time, sleep=time.sleep,
+                 state_path=None):
         self.ser = ser
         self.line = line
         self.arm = arm
+        # 셀 상태 변수 파일(cell_state.py). 롤러 위 원기둥이 있는지(roller_occupied)를 작업 결과로 바꾼다.
+        self.state_path = state_path
         # 작업마다 다시 읽는다. load_calib(part)은 부품 이름("" = 기본)을 받는다.
         self.load_cfg = load_cfg
         self.load_poses = load_poses
@@ -284,6 +288,7 @@ class CellController:
                                                  "step": min(job["i"] + 1, len(job["steps"])),
                                                  "steps": len(job["steps"])},
                 "halted": self._halted,
+                "roller_occupied": cell_state.load(self.state_path)["roller_occupied"],
                 "log": [list(e) for e in self._log],
             }
 
@@ -612,7 +617,14 @@ class CellController:
             steps = cell_jobs.plan_job(cmd, status, cell_jobs.settings(cfg, self.arm), poses, calib, self.line)
         except cell_jobs.JobRejected as exc:
             return str(exc)
-        self._job = {"id": cmd.get("id"), "op": op, "steps": steps, "i": 0, "cur": None, "stop": False}
+        roller_after = None
+        if op == "pick_place":
+            # 롤러 위 원기둥 상태와 맞지 않는 작업(이미 있는데 놓기, 없는데 집기)은 받지 않는다
+            why, roller_after = cell_state.roller_rule(cmd, cell_state.load(self.state_path)["roller_occupied"])
+            if why:
+                return why
+        self._job = {"id": cmd.get("id"), "op": op, "steps": steps, "i": 0, "cur": None, "stop": False,
+                     "roller_after": roller_after}
         return None
 
     @staticmethod
@@ -640,6 +652,16 @@ class CellController:
         job, self._job = self._job, None
         if ok and not reason:
             reason = job.get("note", "")     # 성공했지만 알릴 말(남의 벨트 위 자리라 안전 높이에서 멈춤 등)
+        after = job.get("roller_after")
+        if after is not None:
+            if ok:
+                try:
+                    cell_state.set_roller(after, "작업 %s" % job["id"], self.state_path)
+                except OSError as exc:
+                    reason = (reason + " " if reason else "") + "롤러 상태를 쓰지 못했다: %s" % exc
+            else:
+                reason = (reason or "작업 실패") + (". 롤러 위 원기둥 상태(roller_occupied)는 그대로 두었다."
+                                                   " 원기둥이 어디 있는지 보고 arm_cmd.py <팔> roller full|empty로 고친다")
         self._done.append({"id": job["id"], "op": job["op"], "ok": ok, "reason": reason})
         if ok:
             # 성공이면 보낸 팔 이동이 모두 닿았다. 바로 놓는다.

@@ -14,12 +14,19 @@
       "controller": "ctrl2",
       "address": null,
       "label": "2번 팔 (ctrl2). 포트는 config/devices.json",
-      "safe_z_mm": null,
-      "z_min_mm": null,
-      "pick_z_mm": null
+      "safe_z_mm": 74.9,
+      "z_min_mm": 43.0,
+      "pick_z_mm": null,
+      "carry_mm": 20.0,
+      "belt_dir_arm": [
+        -1.0,
+        0.0
+      ],
+      "camera_mirror": true
     }
   },
   "feed_mm_min": 2000,
+  "joint_feed_deg_min": 600,
   "z_min_mm": null,
   "safe_z_mm": null
 }

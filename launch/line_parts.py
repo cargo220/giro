@@ -1,5 +1,6 @@
 # 라인 한 줄이 띄우는 노드 목록. giro_line.launch.py와 giro_cell.launch.py가 같이 쓴다.
 # describe()는 ROS 없이 시험할 수 있는 순수 함수이고, actions()가 그것을 ExecuteProcess로 바꾼다.
+import json
 import sys
 from pathlib import Path
 
@@ -16,6 +17,26 @@ OPT_KEYS = ("belt_mode", "belt_port", "address", "pause_sec", "auto", "camera", 
 # 런치 파일이 선언하지 않은 인자의 처음 값.
 DEFAULTS = {"belt_port": "", "address": "10", "pause_sec": "0.0", "cam_port": "", "arms": "true",
             "detect": "block"}
+
+
+def line_params(path):
+    """라인 설정 파일(config/line*.yaml)의 line_controller 파라미터를 -p로 넘길 (이름, 값 글) 목록으로 바꾼다.
+    --params-file로 넘기면 파일의 `line_controller:` 키가 이름공간 없는 노드에만 맞아, /line2/line_controller는
+    파일 값을 못 받고 노드 기본값(축 x, 1.0 px/mm, 카메라 쪽 D-)으로 돌았다(2026-12-10 발견). 글은 YAML로 읽히니
+    문자열은 따옴표를 붙인다(따옴표 없는 y는 참이 된다)."""
+    import yaml
+    with open(path, encoding="utf-8") as f:
+        params = yaml.safe_load(f)["line_controller"]["ros__parameters"]
+    out = []
+    for key, value in params.items():
+        if isinstance(value, bool):
+            text = "true" if value else "false"
+        elif isinstance(value, str):
+            text = json.dumps(value)
+        else:
+            text = repr(value)
+        out.append((key, text))
+    return out
 
 
 def describe(line_name, opts, devices_cfg=None, arms_cfg=None):
@@ -47,8 +68,8 @@ def describe(line_name, opts, devices_cfg=None, arms_cfg=None):
                                  ("script", str(ROOT / CAMERA_SCRIPTS[detect]))],
                       "extra": []})
     nodes.append({"name": "line_controller_" + line_name, "script": "line_controller_node.py", "namespace": ns,
-                  "params": [("auto", opts["auto"])],
-                  "extra": ["--params-file", str(ROOT / line["params"])]})
+                  "params": [("auto", opts["auto"])] + line_params(ROOT / line["params"]),
+                  "extra": []})
     if opts["image_view"] == "true":
         topic = "/%s/camera/image_raw" % ns if ns else "/camera/image_raw"
         nodes.append({"name": "image_view_" + line_name, "script": "rqt_image_view", "namespace": ns,

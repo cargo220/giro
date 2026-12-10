@@ -1,4 +1,5 @@
 import unittest
+from unittest import mock
 
 import arm_cmd
 
@@ -139,6 +140,184 @@ class PickZTest(unittest.TestCase):
         z = {"": 55.0}
         arm_cmd.update_pick_z(z, "cyl", 48.0)
         self.assertEqual(z, {"": 55.0})
+
+
+
+class CameraRefTest(unittest.TestCase):
+    """저장한 자리로 집을 때 카메라 기준 픽셀로 부품 자리를 확인한다."""
+    REF = {"line": "line1", "u": 199, "v": 165, "tol_px": 6.0}
+
+    def test_ref_offset_warns_instead_of_refusing(self):
+        line = {"axis": "y", "px_per_mm": -1.28}
+        ref = {"line": "line1", "u": 197, "v": 192, "tol_px": 6.0}
+        # 2026-12-10 현장: (200, 182)는 (+3, -10) px 벗어나 막혔다. 이제 알리고 옮겨 잡는다
+        off, msgs = arm_cmd.plan_ref_offset(ref, ("BLUE", 200, 182), line, [-1.0, 0.0], True, max_mm=10.0)
+        self.assertIsNotNone(off)
+        self.assertTrue(msgs[0].startswith("주의:"))
+        self.assertIn("옮겨 잡기:", msgs[-1])
+        off, msgs = arm_cmd.plan_ref_offset(ref, ("BLUE", 198, 193), line, [-1.0, 0.0], True, max_mm=10.0)
+        self.assertTrue(msgs[0].startswith("카메라 확인"))
+        off, msgs = arm_cmd.plan_ref_offset(ref, ("BLUE", 197, 160), line, [-1.0, 0.0], True, max_mm=10.0)
+        self.assertIsNone(off)                                           # 25 mm: 한도 밖이면 저장한 자세 그대로
+        self.assertIn("한도", msgs[-1])
+        off, msgs = arm_cmd.plan_ref_offset(ref, "블럭이 2개 보인다", line, [-1.0, 0.0], True, max_mm=10.0)
+        self.assertEqual((off, len(msgs)), (None, 1))                    # 못 봐도 막지 않는다
+        off, msgs = arm_cmd.plan_ref_offset(ref, ("BLUE", 200, 182), line, None, True, max_mm=10.0)
+        self.assertIsNone(off)
+
+    def test_check_ref(self):
+        self.assertIsNone(arm_cmd.check_ref(self.REF, ("OBJ", 203, 163)))
+        why = arm_cmd.check_ref(self.REF, ("OBJ", 207, 165))          # 옆으로 8 px
+        self.assertIn("(+8, +0) px", why)
+        self.assertIn("벨트 가운데", why)
+        self.assertIsNotNone(arm_cmd.check_ref(self.REF, ("OBJ", 199, 158)))   # 앞뒤로 7 px
+        self.assertIn("보지 못했다", arm_cmd.check_ref(self.REF, "블럭이 2개 보인다"))
+        self.assertIsNone(arm_cmd.check_ref({"line": "line1", "u": 199, "v": 165}, ("OBJ", 204, 165)))  # 기본 6 px
+
+    def test_set_ref(self):
+        poses = {"arm2": {"pick_cyl": {"pose": {"x": 1, "y": 2, "z": 3, "a": 0, "b": 0, "c": 0}}}}
+        out = arm_cmd.set_ref(poses, "arm2", "pick_cyl", self.REF)
+        self.assertEqual(out["arm2"]["pick_cyl"]["camera_ref"], self.REF)
+        self.assertNotIn("camera_ref", poses["arm2"]["pick_cyl"])        # 원본은 그대로
+        self.assertNotIn("camera_ref", arm_cmd.set_ref(out, "arm2", "pick_cyl", None)["arm2"]["pick_cyl"])
+        with self.assertRaises(ValueError):
+            arm_cmd.set_ref(poses, "arm2", "없는자리", self.REF)
+
+    def test_describe_shows_ref(self):
+        poses = {"pick_cyl": {"pose": {"x": 60.0, "y": -195.0, "z": 76.6, "a": 0, "b": 0, "c": 0}, "camera_ref": self.REF},
+                 "roller": {"pose": {"x": -10.3, "y": -275.4, "z": 86.2, "a": 0, "b": 0, "c": 0}}}
+        text = arm_cmd.describe({"pick": {"name": "pick_cyl"}, "place": {"name": "roller"}}, "arm2", "", poses)
+        self.assertIn("카메라 기준 (199, 165)±6 px", text)
+
+
+class RefOffsetTest(unittest.TestCase):
+    """카메라로 본 부품이 기준 자리에서 비킨 픽셀을 저장한 자리를 옮길 팔 mm로 바꾼다."""
+    REF = {"line": "line1", "u": 199, "v": 165, "tol_px": 6.0}
+    LINE = {"axis": "y", "px_per_mm": -1.28}      # 2026-12-10 line1: 벨트 D+에 화면 v가 1.28 px씩 준다
+    BELT = [-1.0, 0.0]                             # 벨트 D+가 팔 −X 쪽
+
+    def test_side_offset_goes_to_arm_y(self):
+        # 화면 오른쪽(+u)으로 6 px: 위에서 내려다본 카메라라 팔 +Y로 4.69 mm
+        dx, dy, along, side = arm_cmd.ref_offset(self.REF, ("OBJ", 205, 165), self.LINE, self.BELT)
+        self.assertAlmostEqual(dx, 0.0)
+        self.assertAlmostEqual(dy, 6 / 1.28)
+        self.assertAlmostEqual(side, 6 / 1.28)
+        # 카메라가 뒤집혀 있지 않다고 하면 반대
+        dx, dy, _, _ = arm_cmd.ref_offset(self.REF, ("OBJ", 205, 165), self.LINE, self.BELT, mirror=False)
+        self.assertAlmostEqual(dy, -6 / 1.28)
+
+    def test_belt_offset_goes_along_belt(self):
+        # 화면 아래(+v)로 2 px = 벨트 D− 쪽으로 1.56 mm = 팔 +X
+        dx, dy, along, side = arm_cmd.ref_offset(self.REF, ("OBJ", 199, 167), self.LINE, self.BELT)
+        self.assertAlmostEqual(along, -2 / 1.28)
+        self.assertAlmostEqual(dx, 2 / 1.28)
+        self.assertAlmostEqual(dy, 0.0)
+        self.assertEqual(arm_cmd.ref_offset(self.REF, ("OBJ", 199, 165), self.LINE, self.BELT)[:2], (0.0, 0.0))
+
+    def test_describe_offset(self):
+        poses = {"pick_cyl": {"pose": {"x": 60.0, "y": -195.0, "z": 76.6, "a": 0, "b": 0, "c": 0}},
+                 "roller": {"pose": {"x": -10.3, "y": -275.4, "z": 86.2, "a": 0, "b": 0, "c": 0}}}
+        cmd = {"pick": {"name": "pick_cyl", "offset": {"x": 1.56, "y": -2.3}}, "place": {"name": "roller"}}
+        self.assertIn("X +1.6 Y -2.3 mm 옮겨", arm_cmd.describe(cmd, "arm2", "", poses))
+
+    def test_line_params_reads_line1(self):
+        cfg = arm_cmd.line_params("line1")
+        self.assertEqual(cfg["axis"], "y")
+        self.assertLess(cfg["px_per_mm"], 0)
+
+
+class SortCommandTest(unittest.TestCase):
+    """sort: 보이는 부품의 종류를 골라 그 종류의 pick·place로 pick 명령에 넘긴다."""
+    SHAPE = {"w": 110.0, "h": 47.0, "px": 3600.0, "M": 112.0, "m": 46.0, "sol": 0.80, "den": 0.70, "per": 380.0}
+    TABLE = {"parts": {"3_under_L": {"color": "BLUE", "pick": "pick_3_under_L", "place": "poly_drop",
+                                     "shape": {k: [v, 0.0] for k, v in SHAPE.items()}},
+                       "6_fender": {"color": "RED", "pick": "pick_6_fender", "place": "poly_drop",
+                                    "shape": {"w": [112.0, 0.0], "h": [50.0, 0.0], "px": [4600.0, 0.0], "sol": [0.95, 0.0]}}}}
+    POSES = {"arm2": {"pick_3_under_L": {"pose": {}}, "poly_drop": {"pose": {}, "belt": "line2"}}}
+
+    def run_sort(self, got, poses=None):
+        import argparse
+        args = argparse.Namespace(arm="arm2", part="", words=["sort"])
+        seen = {}
+
+        def fake_pick(a, cfg):
+            seen["words"] = list(a.words)
+            return 0
+        with mock.patch.object(arm_cmd, "read_shapes", return_value=(got, 0)), \
+                mock.patch("parts_table.load", return_value=self.TABLE), \
+                mock.patch("arm_teleop.load_poses", return_value=poses or self.POSES), \
+                mock.patch.object(arm_cmd, "cmd_pick_place", side_effect=fake_pick), \
+                mock.patch("builtins.print"):
+            rc = arm_cmd.cmd_sort(args, {})
+        return rc, seen.get("words")
+
+    def test_sort_picks_classified_kind(self):
+        got = [("BLUE", 198, 193, dict(self.SHAPE)) for _ in range(10)]
+        self.assertEqual(self.run_sort(got), (0, ["pick", "pick_3_under_L", "place", "poly_drop"]))
+
+    def test_sort_refuses_unknown_or_missing_pose(self):
+        far = [("BLUE", 198, 193, {"w": 60.0, "h": 60.0, "px": 2000.0, "sol": 0.5}) for _ in range(10)]
+        self.assertEqual(self.run_sort(far), (1, None))
+        few = [("BLUE", 198, 193, dict(self.SHAPE)) for _ in range(3)]
+        self.assertEqual(self.run_sort(few), (1, None))
+        got = [("BLUE", 198, 193, dict(self.SHAPE)) for _ in range(10)]
+        self.assertEqual(self.run_sort(got, poses={"arm2": {"poly_drop": {"pose": {}}}}), (1, None))   # pick 자세 없음
+
+    def test_shape_reader_keeps_single_object_lines(self):
+        from collections import deque
+        r = arm_cmd.ShapeReader.__new__(arm_cmd.ShapeReader)
+        r.q = deque(["BLUE@198,193;px=3600;sol=0.8", "", "BLUE@198,193;px=3610 RED@10,10;px=200",
+                     "BLUE@199,193;px=3590;sol=0.81"])
+        got, many = r.collect(5, timeout=0.1)
+        self.assertEqual([(g[0], g[1], g[3]["px"]) for g in got], [("BLUE", 198, 3600.0), ("BLUE", 199, 3590.0)])
+        self.assertEqual(many, 1)
+
+    def run_learn(self, got):
+        import argparse
+        args = argparse.Namespace(arm="arm2", part="", words=["learn", "3_under_L"])
+        cfg = {"arms": {"arm2": {"controller": "ctrl2"}}}
+        with mock.patch.object(arm_cmd, "read_shapes", return_value=(got, 0)), \
+                mock.patch("devices.line_for_controller", return_value=("line1", {})), \
+                mock.patch.object(arm_cmd, "line_params", return_value={"axis": "y", "center_y": 193.0}), \
+                mock.patch("parts_table.load", return_value={"parts": {}}), \
+                mock.patch("parts_table.save") as save, \
+                mock.patch("builtins.print"):
+            rc = arm_cmd.cmd_learn(args, cfg)
+        return rc, save.called
+
+    def test_learn_only_at_stop_line(self):
+        at = [("BLUE", 198, 193 + (i % 3) - 1, dict(self.SHAPE)) for i in range(15)]
+        self.assertEqual(self.run_learn(at), (0, True))
+        off = [("BLUE", 198, 172, dict(self.SHAPE)) for _ in range(15)]     # 손으로 놓아 정렬 자리 위
+        self.assertEqual(self.run_learn(off), (1, False))
+
+    def test_stop_gap(self):
+        got = [("RED", 120, v, {}) for v in (190, 191, 199)]
+        self.assertEqual(arm_cmd.stop_gap(got, {"axis": "y", "center_y": 193.0}), (-2.0, 193.0))
+        self.assertEqual(arm_cmd.stop_gap(got, {"axis": "x", "center_x": 100.0}), (20.0, 100.0))
+        self.assertEqual(arm_cmd.stop_gap(got, {"axis": "y"}), (None, None))
+
+    def test_camera_silent_reason(self):
+        class FakeRb:
+            def __init__(self, lines):
+                self.lines = lines
+
+            def poll(self):
+                pass
+
+            def stable(self):
+                return "블럭이 안 보인다"
+        self.assertEqual(arm_cmd.wait_stable(FakeRb(0), wait=0.0), arm_cmd.CAMERA_SILENT)
+        self.assertEqual(arm_cmd.wait_stable(FakeRb(5), wait=0.0), "블럭이 안 보인다")
+        from collections import deque
+        r = arm_cmd.ShapeReader.__new__(arm_cmd.ShapeReader)
+        r.q, r.lines = deque(["", ""]), 0                 # 물건이 없어도 줄은 온다
+        r.collect(5, timeout=0.05)
+        self.assertEqual(r.lines, 2)
+
+    def test_majority(self):
+        self.assertEqual(arm_cmd.majority(["BLUE", "BLUE", "OBJ"]), "BLUE")
+        self.assertIsNone(arm_cmd.majority([]))
 
 
 if __name__ == "__main__":

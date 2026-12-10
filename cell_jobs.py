@@ -37,6 +37,9 @@ def settings(cfg, arm):
         "slow_feed_mm_min": get("slow_feed_mm_min", 600),
         "grip_wait_sec": get("grip_wait_sec", 0.5),
         "pick_z_mm": get("pick_z_mm"),          # 숫자이거나 부품 이름별 사전. 풀지 않는다
+        # 집은 뒤 들고 옮기는 높이. 없으면 안전 높이로 올라가 옮기고, 있으면 집는 높이·놓는 높이 가운데 높은 쪽
+        # + 이 값(mm)까지만 들어 옆으로 옮긴다(2026-12-10 arm2: 원기둥을 20 mm만 들어 바로 롤러로).
+        "carry_mm": get("carry_mm"),
         "joint_feed_deg_min": get("joint_feed_deg_min", DEFAULT_JOINT_FEED),
     }
 
@@ -100,10 +103,24 @@ def _saved(poses, name, missing):
     return out, saved.get("belt")
 
 
+# 저장한 자리를 옮겨 잡는 최대 거리(mm). 카메라가 본 부품이 기준 자리에서 조금 비켜 있을 때만 쓴다.
+MAX_OFFSET_MM = 10.0
+
+
 def _spot(spec, status, s, poses, calib, label):
-    """pick·place 한 곳을 (pose, belt)로 푼다. 좌표는 보정 범위 안이어야 한다."""
+    """pick·place 한 곳을 (pose, belt)로 푼다. 좌표는 보정 범위 안이어야 한다.
+    저장한 자리에 "offset": {"x", "y"}(mm)가 있으면 그만큼 옮긴 자리다(MAX_OFFSET_MM 안, 높이·A B C는 그대로)."""
     if "name" in spec:
         pose, belt = _saved(poses, spec["name"], "%s 자리 '%s'가 저장돼 있지 않다" % (label, spec["name"]))
+        off = spec.get("offset")
+        if off is not None:
+            if not isinstance(off, dict):
+                raise ValueError("%s offset은 {\"x\", \"y\"} 사전이어야 한다" % label)
+            dx, dy = _num(off.get("x"), "%s offset x" % label), _num(off.get("y"), "%s offset y" % label)
+            if math.hypot(dx, dy) > MAX_OFFSET_MM:
+                raise JobRejected("%s 자리 '%s'를 %.1f mm 옮겨 잡으라 했다. %.0f mm보다 멀면 옮겨 잡지 않는다"
+                                  % (label, spec["name"], math.hypot(dx, dy), MAX_OFFSET_MM))
+            pose = dict(pose, x=pose["x"] + dx, y=pose["y"] + dy)
         return pose, belt if belt is not None else spec.get("belt")
     x, y, z = (_num(spec[k], "%s %s" % (label, k)) for k in ("x", "y", "z"))
     if calib is None:
@@ -154,6 +171,8 @@ def _plan_move(cmd, status, s, poses, own_line):
 
 
 def _plan_pick_place(cmd, status, s, poses, calib, own_line):
+    """집어서 놓기 단계. 집는 자리와 놓는 자리에는 늘 바로 위에서 곧게 내려간다(옆에서 들어가지 않는다).
+    옆으로 옮기는 구간은 그 자리 높이 + 접근(approach_mm)보다 낮게 지나가지 않는다."""
     _need(s, "safe_z_mm", "안전 높이")
     _need(s, "z_min_mm", "Z 하한")
     pick, pick_belt = _spot(cmd["pick"], status, s, poses, calib, "pick")
@@ -163,22 +182,48 @@ def _plan_pick_place(cmd, status, s, poses, calib, own_line):
     for pose, what in ((pick, "pick"), (place, "place")):
         _check_z(s, pose["z"], what)
     _check_z(s, safe, "안전 높이")
+    carry = s.get("carry_mm")
+    if carry is not None:
+        try:
+            carry = _num(carry, "carry_mm")
+        except ValueError:
+            raise JobRejected("config/arms.json의 carry_mm이 숫자가 아니다: %r" % (carry,))
+        if carry <= 0:
+            raise JobRejected("config/arms.json의 carry_mm은 0보다 커야 한다: %g" % carry)
     now = status["pose"]
-    first = max(safe, now["z"])
-    pick_up = max(safe, pick["z"])
-    place_up = max(safe, place["z"])
     steps = _holds([pick_belt, place_belt], own_line)
-    steps += [("move", _lift(now, first), fast),
-              ("move", dict(pick, z=pick_up), fast),
-              ("move", dict(pick, z=pick["z"] + up), fast),
-              ("move", dict(pick), slow),
-              ("pump", "on"), ("sleep", s["grip_wait_sec"]),
-              ("move", dict(pick, z=pick_up), fast),
-              ("move", dict(place, z=place_up), fast),
-              ("move", dict(place, z=place["z"] + up), fast),
-              ("move", dict(place), slow),
-              ("pump", "blow"), ("sleep", BLOW_SEC), ("pump", "off"),
-              ("move", dict(place, z=place_up), fast)]
+    last = [None]
+
+    def move(pose, feed):
+        # 바로 앞 목표와 같은 자리면 보내지 않는다(높이가 겹칠 때 생기는 빈 이동)
+        key = (round(pose["x"], 3), round(pose["y"], 3), round(pose["z"], 3))
+        if key != last[0]:
+            steps.append(("move", pose, feed))
+            last[0] = key
+
+    # 집으러 가기: 지금 자리에서 곧게 올라(안전 높이·지금 높이·집는 높이 + 접근 가운데 가장 높은 곳),
+    # 그 높이로 집는 자리 위로 옮긴 뒤, 접근 높이까지 빠르게, 집는 높이까지 천천히 곧게 내려간다.
+    go_in = max(safe, now["z"], pick["z"] + up)
+    move(_lift(now, go_in), fast)
+    move(dict(pick, z=go_in), fast)
+    move(dict(pick, z=pick["z"] + up), fast)
+    move(dict(pick), slow)
+    steps += [("pump", "on"), ("sleep", s["grip_wait_sec"])]
+    # 들고 옮기기: 집은 자리에서 곧게 든 뒤 그 높이로 놓는 자리 위로 옮긴다.
+    if carry is None:
+        travel = max(safe, pick["z"] + up, place["z"] + up)     # 안전 높이로 올라가 옮긴다
+        move(dict(pick, z=travel), fast)
+    else:
+        # 집는 높이·놓는 높이 가운데 높은 쪽 + carry까지만 곧게 든다(흡착한 채라 천천히)
+        travel = max(pick["z"], place["z"]) + carry
+        move(dict(pick, z=travel), slow)
+    move(dict(place, z=travel), fast)
+    # 놓기: 놓는 자리 위에서 접근 높이까지 빠르게, 놓는 높이까지 천천히 곧게 내려간다.
+    if travel > place["z"] + up:
+        move(dict(place, z=place["z"] + up), fast)
+    move(dict(place), slow)
+    steps += [("pump", "blow"), ("sleep", BLOW_SEC), ("pump", "off")]
+    move(dict(place, z=max(safe, place["z"] + up)), fast)
     return steps
 
 

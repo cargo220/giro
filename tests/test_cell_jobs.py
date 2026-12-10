@@ -22,6 +22,58 @@ class PlanJobTest(unittest.TestCase):
         self.assertEqual([st[1] for st in steps if st[0] == "pump"], ["on", "blow", "off"])
         self.assertEqual(steps[1][1]["c"], 10.0)                 # 좌표 pick은 지금 C를 유지, A B는 0
 
+    def test_pick_place_carry_low(self):
+        # carry_mm이 있으면 안전 높이까지 올라가지 않고, 집는·놓는 높이 가운데 높은 쪽 + carry로 들고 옮긴다
+        poses = dict(POSES, roller={"pose": dict(POSES["rework"]["pose"], x=160.0, z=86.0)})
+        cmd = {"op": "pick_place", "pick": {"x": 230.0, "y": 10.0, "z": 76.0}, "place": {"name": "roller"}}
+        steps = cj.plan_job(cmd, HERE, dict(S, carry_mm=20.0), poses, CALIB, "line1")
+        moves = [st for st in steps if st[0] == "move"]
+        z = [m[1]["z"] for m in moves]
+        # 처음 접근은 그대로(안전 높이 → pick 위 20 → pick), 들기 106 → 롤러 위 106 → 롤러, 놓고 안전 높이
+        self.assertEqual(z, [150.0, 150.0, 96.0, 76.0, 106.0, 106.0, 86.0, 150.0])
+        lift, carry = moves[4], moves[5]
+        self.assertEqual((lift[1]["x"], lift[2]), (230.0, 600))  # 집은 자리에서 곧게, 천천히 든다
+        self.assertEqual((carry[1]["x"], carry[1]["z"]), (160.0, 106.0))
+        self.assertEqual([st[1] for st in steps if st[0] == "pump"], ["on", "blow", "off"])
+        # 놓는 자리가 더 낮으면 들기 높이에서 놓는 자리 위 20 mm까지 한 번 더 내려간다
+        low = dict(POSES, roller={"pose": dict(POSES["rework"]["pose"], x=160.0, z=40.0)})
+        z2 = [st[1]["z"] for st in cj.plan_job(cmd, HERE, dict(S, carry_mm=20.0), low, CALIB, "line1") if st[0] == "move"]
+        self.assertEqual(z2, [150.0, 150.0, 96.0, 76.0, 96.0, 96.0, 60.0, 40.0, 150.0])
+        for bad in (0, -5, "abc"):
+            with self.assertRaises(cj.JobRejected):
+                cj.plan_job(cmd, HERE, dict(S, carry_mm=bad), poses, CALIB, "line1")
+
+    def test_always_enters_from_above(self):
+        # 안전 높이가 원기둥 꼭대기보다 낮아도(2026-12-10 arm2 74.9) 집는 자리에는 위에서 곧게 내려간다
+        cmd = {"op": "pick_place", "pick": {"x": 230.0, "y": 10.0, "z": 76.0}, "place": {"name": "rework"}}
+        for safe in (74.9, 150.0):
+            for carry in (None, 20.0):
+                s = dict(S, safe_z_mm=safe, carry_mm=carry)
+                moves = [st[1] for st in cj.plan_job(cmd, HERE, s, POSES, CALIB, "line1") if st[0] == "move"]
+                prev = HERE["pose"]
+                for m in moves:
+                    if (m["x"], m["y"]) != (prev["x"], prev["y"]):
+                        # 옆으로 옮기는 이동은 출발·도착 높이가 같고(곧게 오르내린 뒤 옮긴다), 집는·놓는 높이 + 접근보다 낮지 않다
+                        self.assertEqual(m["z"], prev["z"], (safe, carry, m))
+                        self.assertGreaterEqual(m["z"], 70.0 + 20.0 - 1e-9)
+                    prev = m
+                i = next(k for k, m in enumerate(moves) if m["z"] == 76.0)
+                self.assertEqual((moves[i - 1]["x"], moves[i - 1]["z"]), (230.0, 96.0))   # 집기 바로 앞은 바로 위 20 mm
+
+    def test_saved_spot_with_offset(self):
+        # 카메라가 본 부품이 기준 자리에서 비킨 만큼 저장한 자리를 옮겨 잡는다(높이·A B C는 그대로)
+        poses = dict(POSES, pick_cyl={"pose": {"x": 60.0, "y": -195.0, "z": 76.6, "a": 0.7, "b": -4.9, "c": -100.0}})
+        cmd = {"op": "pick_place", "pick": {"name": "pick_cyl", "offset": {"x": 1.5, "y": -3.0}}, "place": {"name": "rework"}}
+        steps = cj.plan_job(cmd, HERE, S, poses, None, "line1")
+        grab = [st[1] for st in steps if st[0] == "move" and st[1]["z"] == 76.6][0]
+        self.assertEqual((grab["x"], grab["y"]), (61.5, -198.0))
+        self.assertEqual((grab["a"], grab["b"], grab["c"]), (0.7, -4.9, -100.0))
+        with self.assertRaises(cj.JobRejected):
+            cj.plan_job(dict(cmd, pick={"name": "pick_cyl", "offset": {"x": 9.0, "y": 6.0}}), HERE, S, poses, None, "line1")
+        with self.assertRaises(cj.JobRejected) as ctx:
+            cj.plan_job(dict(cmd, pick={"name": "pick_cyl", "offset": {"x": "a", "y": 0}}), HERE, S, poses, None, "line1")
+        self.assertIn("명령 형식", str(ctx.exception))
+
     def test_foreign_belt_spot_starts_with_hold(self):
         poses = dict(POSES, poly_drop={"pose": dict(POSES["rework"]["pose"], x=170.0), "belt": "line2"},
                      roller={"pose": dict(POSES["rework"]["pose"], x=160.0), "belt": "line1"})
@@ -100,7 +152,8 @@ class PlanJobTest(unittest.TestCase):
         self.assertEqual([st[1]["z"] for st in steps], [200.0, 180.0, 180.0])
         steps = cj.plan_job(dict(pick, place={"name": "top"}), HERE, S, poses, CALIB, "line1")
         z = [st[1]["z"] for st in steps if st[0] == "move"]
-        self.assertEqual(z, [150.0, 150.0, 75.0, 55.0, 150.0, 180.0, 200.0, 180.0, 180.0])
+        # 놓는 자리가 안전 높이보다 높으면 놓는 높이 + 접근(200)까지 곧게 들고 옮겨 곧게 내려간다
+        self.assertEqual(z, [150.0, 150.0, 75.0, 55.0, 200.0, 200.0, 180.0, 200.0])
 
     def test_malformed_commands_are_rejected(self):
         good = {"x": 230.0, "y": 10.0, "z": 55.0}

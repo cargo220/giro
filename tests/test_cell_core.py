@@ -301,7 +301,8 @@ class CellCoreTest(unittest.TestCase):
         run(ctrl, clock, 0.2); ser.reject_next = "Error,A102,Soft limit:X"
         ctrl.submit({"id": "r", "op": "jog", "dx": 300.0}); run(ctrl, clock, 0.1)
         st = ctrl.arm_state()
-        self.assertEqual(set(st), {"arm", "state", "ctrl_state", "pose", "joints", "d", "pump", "job", "halted", "log"})
+        self.assertEqual(set(st), {"arm", "state", "ctrl_state", "pose", "joints", "d", "pump", "job", "halted",
+                                   "roller_occupied", "log"})
         self.assertEqual(st["state"], "Run")
         self.assertEqual(st["job"], {"id": "r", "op": "jog", "step": 1, "steps": 1})
         self.assertEqual(st["log"], [[1, "Error,A102,Soft limit:X"]])
