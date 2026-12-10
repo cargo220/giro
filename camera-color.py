@@ -130,7 +130,7 @@ FEATURES = [
     ("per", lambda b: b.perimeter(), 0),
     ("M", lambda b: _len(b.major_axis_line()), 0),
     ("m", lambda b: _len(b.minor_axis_line()), 0),
-    # 둘레 사각형 왼쪽 위 꼭짓점. 라인이 부품 앞 끝(벨트 방향)으로 세울 때 쓴다(line_controller_node.py align_on: lead).
+    # 둘레 사각형 왼쪽 위 꼭짓점. 라인이 부품이 영역에 다 들어왔는지 볼 때 쓴다(line_controller_node.py align_on: lead).
     ("bx", lambda b: b.x(), 0),
     ("by", lambda b: b.y(), 0),
 ]

@@ -36,12 +36,14 @@
 #   공백(약 6초)과 block_bridge가 스크립트를 다시 올리는 공백(15초 + 켜기)을 견디고, camera_give_up_sec 넘으면 자동을 끈다.
 #   카메라 줄이 안 올 때는 자동을 켜지 않는다(끊기기 전 추적으로 정렬 자리를 고르지 않게).
 #
-# 앞 끝으로 세우기 (align_on: lead)
-#   부품은 화면 끝에서 들어와 한동안 일부만 보인다. 보이는 부분의 가운데는 실제 부품보다 덜 움직여서, 가운데로 맞추면
-#   벨트를 조금씩 여러 번(25 → 16 → 7 → 2 mm) 끊어 옮겼다(2026-12-10 현장, 영역 세로 83 px에 부품 70~80 px).
-#   앞 끝(벨트가 부품을 보내는 쪽 끝, 둘레 사각형의 그쪽 변)은 들어오자마자 다 보이고 벨트와 1:1로 움직인다.
-#   그래서 앞 끝을 lead_target에 세운다. 공급은 앞 끝이 approach_px 안에 올 때까지 이어 돌고, 정렬은 대개 한 번이다.
-#   부품이 다 들어온 자리에서 서니 모양 값도 잘리지 않는다. 카메라 줄에 bx·by(둘레 사각형 꼭짓점)가 없으면 가운데로 맞춘다.
+# 다 보일 때까지 다가가기 (align_on: lead)
+#   부품은 영역 끝(view_enter)에서 들어와 한동안 일부만 보인다. 보이는 부분의 가운데는 실제 부품보다 덜 움직여서, 그때부터
+#   가운데로 맞추면 벨트를 조금씩 여러 번(25 → 16 → 7 → 2 mm) 끊어 옮겼다(2026-12-10 현장, 영역 세로 83 px에 부품 70~80 px).
+#   그래서 덩어리가 들어오는 쪽 영역 끝에 걸려 있는 동안(둘레 사각형 bx·by·w·h로 본다)은 서지 않고 공급을 이어 간다.
+#   다 들어온 뒤에 가운데가 approach_px 안에 오면 서고, 정렬은 예전처럼 가운데를 center에 맞춘다. 그래서 서는 자리는
+#   가운데 기준(center_y 193) 그대로이고, 그 자리에서 가르친 집는 자세(pick_cyl, pick_4_tank)를 다시 가르칠 필요가 없다.
+#   앞 끝이 반대쪽 영역 끝(view_exit) 가까이 오면, 다 들어오지 않았어도 선다(영역보다 긴 부품이 롤러까지 가지 않게).
+#   카메라 줄에 bx·by가 없으면 예전처럼 가운데가 approach_px 안에 오면 선다.
 #
 # 롤러 검사 (roller_inspect: true, line1)
 #   벨트가 롤러를 돌리니, 롤러 위 원기둥을 검사하려면 벨트가 움직여야 하고 부품을 집으려면 서야 한다. 벨트를 쓸데없이
@@ -80,17 +82,18 @@ BLOCK_RE = re.compile(r"([A-Z]+)@(-?\d+),(-?\d+)")
 
 
 class Track:
-    def __init__(self, track_id, color, x, y, now, belt_d):
+    def __init__(self, track_id, color, x, y, now, belt_d, ext=None):
         self.id = track_id
         self.color = color
         self.x = x
         self.y = y
         self.seen = now
         self.belt_d = belt_d
+        self.ext = ext          # 벨트 방향 축의 둘레 사각형 (낮은 끝, 높은 끝) px. 모르면 None
         self.hist = deque([(now, x, y, belt_d)], maxlen=40)   # 최근 검출 (시각, x, y, 그때 벨트 D)
 
-    def update(self, color, x, y, now, belt_d):
-        self.color, self.x, self.y, self.seen, self.belt_d = color, x, y, now, belt_d
+    def update(self, color, x, y, now, belt_d, ext=None):
+        self.color, self.x, self.y, self.seen, self.belt_d, self.ext = color, x, y, now, belt_d, ext
         self.hist.append((now, x, y, belt_d))
 
 
@@ -124,11 +127,12 @@ class LineController(Node):
         # 공급 중 이 시간 동안 블럭이 하나도 안 보이면 벨트를 세운다. 못 본 블럭을 끝으로 밀어내지 않는다.
         self.feed_timeout_sec = float(p("feed_timeout_sec", 30.0))
         start_auto = bool(p("auto", False))
-        # 무엇을 세울 자리에 맞추나: center(덩어리 가운데를 center_x·y에) 또는 lead(앞 끝을 lead_target에)
+        # 다가가는 법: center(가운데가 approach_px 안이면 섬) 또는 lead(다 보일 때까지 공급, 위 머리 주석). 서는 자리는 둘 다 center다
         self.align_on = str(p("align_on", "center"))
         if self.align_on not in ("center", "lead"):
             raise ValueError("align_on은 center 또는 lead다: %r" % (self.align_on,))
-        self.lead_target = float(p("lead_target", 0.0))
+        self.view_enter = float(p("view_enter", 0.0))   # 부품이 들어오는 쪽 영역 끝(벨트 방향 축 px)
+        self.view_exit = float(p("view_exit", 0.0))     # 반대쪽(롤러 쪽) 영역 끝
         self.lead_warned = False
         # 롤러 검사(위 머리 주석)
         self.roller_inspect = bool(p("roller_inspect", False))
@@ -192,7 +196,8 @@ class LineController(Node):
             "라인 제어: 축 %s, %.2f px/mm, 중앙 (%.0f, %.0f), 카메라 쪽 D%s, %s"
             % (self.axis, self.px_per_mm, self.center[0], self.center[1],
                "-" if self.camera_dir < 0 else "+",
-               "앞 끝을 %s %.0f에 세움" % (self.axis, self.lead_target) if self.align_on == "lead" else "가운데를 세움"))
+               "다 보일 때까지 다가가 가운데를 세움(영역 %s %.0f~%.0f)" % (self.axis, self.view_exit, self.view_enter)
+               if self.align_on == "lead" else "가운데를 세움"))
 
     # ── 입력 ──────────────────────────────────────────────
 
@@ -219,7 +224,7 @@ class LineController(Node):
         now = time.time()
         self.last_blocks = now
         if self.align_on == "lead":
-            found = self.lead_points(msg.data)
+            found = self.edge_points(msg.data)
         else:
             found = [(c, float(x), float(y)) for c, x, y in BLOCK_RE.findall(msg.data)]
         self.match(found, now)
@@ -228,19 +233,21 @@ class LineController(Node):
         """공급할 때 부품이 벨트 방향 축에서 움직이는 쪽(+1이면 값이 커진다)."""
         return 1 if self.px_per_mm * self.camera_dir > 0 else -1
 
-    def lead_points(self, text):
-        """물건마다 (이름, x, y)를 내되 벨트 방향 좌표는 앞 끝이다(둘레 사각형 bx·by·w·h). 값이 없으면 가운데."""
+    def edge_points(self, text):
+        """물건마다 (이름, x, y, 벨트 방향 둘레 사각형 (낮은 끝, 높은 끝))를 낸다. x, y는 가운데다.
+        둘레 사각형(bx·by·w·h)이 없으면 끝은 None이다."""
         out = []
         for o in part_shapes.parse(text):
-            x, y, sh = float(o["u"]), float(o["v"]), o["shape"]
+            sh = o["shape"]
+            ext = None
             if self.axis == "y" and "by" in sh and "h" in sh:
-                y = sh["by"] if self.travel() < 0 else sh["by"] + sh["h"] - 1
+                ext = (sh["by"], sh["by"] + sh["h"] - 1)
             elif self.axis == "x" and "bx" in sh and "w" in sh:
-                x = sh["bx"] if self.travel() < 0 else sh["bx"] + sh["w"] - 1
+                ext = (sh["bx"], sh["bx"] + sh["w"] - 1)
             elif not self.lead_warned:
                 self.lead_warned = True
-                self.get_logger().warn("카메라 줄에 둘레 사각형(bx·by)이 없어 앞 끝 대신 가운데로 맞춘다. 카메라 스크립트를 본다")
-            out.append((o["name"], x, y))
+                self.get_logger().warn("카메라 줄에 둘레 사각형(bx·by)이 없어 예전처럼 가운데로 다가간다. 카메라 스크립트를 본다")
+            out.append((o["name"], float(o["u"]), float(o["v"]), ext))
         return out
 
     # ── 추적 ──────────────────────────────────────────────
@@ -259,7 +266,8 @@ class LineController(Node):
 
     def match(self, found, now):
         pairs = []
-        for i, (color, x, y) in enumerate(found):
+        for i, f in enumerate(found):
+            color, x, y = f[0], f[1], f[2]
             for track in self.tracks.values():
                 px, py = self.predicted(track)
                 cost = ((px - x) ** 2 + (py - y) ** 2) ** 0.5
@@ -275,11 +283,12 @@ class LineController(Node):
                 continue
             used_found.add(i)
             used_track.add(track_id)
-            color, x, y = found[i]
-            self.tracks[track_id].update(color, x, y, now, self.belt_d)
-        for i, (color, x, y) in enumerate(found):
+            f = found[i]
+            self.tracks[track_id].update(f[0], f[1], f[2], now, self.belt_d, f[3] if len(f) > 3 else None)
+        for i, f in enumerate(found):
             if i not in used_found:
-                self.tracks[self.next_id] = Track(self.next_id, color, x, y, now, self.belt_d)
+                self.tracks[self.next_id] = Track(self.next_id, f[0], f[1], f[2], now, self.belt_d,
+                                                  f[3] if len(f) > 3 else None)
                 self.next_id += 1
         for track_id in [t.id for t in self.tracks.values() if now - t.seen > self.lost_sec]:
             track = self.tracks.pop(track_id)
@@ -291,14 +300,36 @@ class LineController(Node):
         return (self.target() - a) * travel
 
     def target(self):
-        """세울 자리(벨트 방향 축 px). 앞 끝으로 세우면 lead_target, 아니면 center의 그 축 값."""
-        return self.lead_target if self.align_on == "lead" else self.along(*self.center)
+        """세울 자리(벨트 방향 축 px): center의 그 축 값."""
+        return self.along(*self.center)
 
     def group_value(self, values):
-        """덩어리 블럭들의 벨트 방향 값 하나. 가운데로 세우면 양 끝의 가운데, 앞 끝으로 세우면 가장 앞선 값."""
-        if self.align_on == "lead":
-            return min(values) if self.travel() < 0 else max(values)
+        """덩어리 블럭들의 벨트 방향 값 하나: 양 끝의 가운데."""
         return (min(values) + max(values)) / 2
+
+    def cluster_extent(self, group):
+        """덩어리의 벨트 방향 둘레 (낮은 끝, 높은 끝), 지금 벨트 위치로 옮겨 본 값. 하나라도 모르면 None."""
+        lo = hi = None
+        for track, _px, _py in group:
+            if track.ext is None:
+                return None
+            shift = 0.0
+            if self.belt_d is not None and track.belt_d is not None:
+                shift = self.px_per_mm * (self.belt_d - track.belt_d)
+            a, b = track.ext[0] + shift, track.ext[1] + shift
+            lo = a if lo is None else min(lo, a)
+            hi = b if hi is None else max(hi, b)
+        return lo, hi
+
+    def still_entering(self, ext):
+        """덩어리가 들어오는 쪽 영역 끝에 아직 걸려 있으면(일부만 보임) True."""
+        lo, hi = ext
+        return hi >= self.view_enter - 1 if self.travel() < 0 else lo <= self.view_enter + 1
+
+    def near_exit(self, ext):
+        """앞 끝이 반대쪽(롤러 쪽) 영역 끝 가까이 왔으면 True."""
+        lo, hi = ext
+        return lo <= self.view_exit + 2 if self.travel() < 0 else hi >= self.view_exit - 2
 
     def clusters(self):
         tracks = list(self.tracks.values())
@@ -350,7 +381,16 @@ class LineController(Node):
 
     def lead_in_zone(self):
         lead = self.lead_cluster()
-        return lead is not None and self.remaining(self.cluster_center(lead)) <= self.approach_px
+        if lead is None:
+            return False
+        if self.align_on == "lead":
+            ext = self.cluster_extent(lead)
+            if ext is not None:
+                if self.near_exit(ext):
+                    return True             # 영역보다 길어도 롤러 쪽 끝에 오면 선다
+                if self.still_entering(ext):
+                    return False            # 일부만 보이는 동안은 가운데를 믿지 않고 이어 공급한다
+        return self.remaining(self.cluster_center(lead)) <= self.approach_px
 
     def send_speed(self, value):
         self.want_speed = value
@@ -592,8 +632,8 @@ class LineController(Node):
         if self.align_gain is not None:
             gain = self.align_gain
         if abs(rem) <= self.tolerance_px:
-            self.get_logger().info("정렬 끝: %s %s %.1f px (목표 %.0f, 차이 %+.1f px, 검출 %d장)" % (
-                "앞 끝" if self.align_on == "lead" else "중심", self.axis, center, self.target(), -rem, n))
+            self.get_logger().info("정렬 끝: 중심 %s %.1f px (목표 %.0f, 차이 %+.1f px, 검출 %d장)" % (
+                self.axis, center, self.target(), -rem, n))
             self.enter("hold")
             return
         if self.align_tries >= self.max_align:

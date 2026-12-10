@@ -194,44 +194,60 @@ class CameraGapTest(unittest.TestCase):
 
 @unittest.skipUnless(HAVE_ROS, "rclpy를 불러올 수 없다")
 class LeadAlignTest(unittest.TestCase):
-    """앞 끝으로 세우기: 일부만 보이는 부품도 앞 끝(둘레 사각형 위 변)은 벨트와 1:1로 움직인다(2026-12-10 끊어 움직임)."""
+    """다 보일 때까지 다가가기: 영역 끝에 걸린(일부만 보이는) 부품은 서지 않고, 다 들어오면 가운데를 193에 세운다.
+    2026-12-10 끊어 움직임을 고치되 서는 자리(가운데 193)는 그대로 두어 가르친 집는 자세를 그대로 쓴다."""
 
     def setUp(self):
         import line_controller_node as lc
         rclpy.init()
         n = self.node = lc.LineController()
         n.axis, n.px_per_mm, n.camera_dir = "y", -1.28, 1          # 부품은 v가 작아지는 쪽(롤러 쪽)으로 간다
-        n.center, n.align_on, n.lead_target, n.approach_px = (199.0, 193.0), "lead", 155.0, 12.0
+        n.center, n.align_on, n.approach_px = (199.0, 193.0), "lead", 12.0
+        n.view_enter, n.view_exit = 234.0, 152.0
         n.belt_d = 0.0
 
     def tearDown(self):
         self.node.destroy_node()
         rclpy.shutdown()
 
-    def test_lead_point_is_top_edge(self):
-        n = self.node
-        # 화면 아래 끝(234)에 걸려 위쪽 40 px만 보이는 부품: 가운데 v 214, 앞 끝 by 195
-        pts = n.lead_points("RED@198,214;px=1500;w=69;h=40;bx=164;by=195")
-        self.assertEqual(pts, [("RED", 198.0, 195.0)])
-        self.assertEqual(n.remaining(195.0), 40.0)                     # 앞 끝이 155까지 40 px 남았다
-        self.assertEqual(n.lead_points("OBJ@198,214"), [("OBJ", 198.0, 214.0)])   # 꼭짓점이 없으면 가운데
-        n.camera_dir = -1                                              # 반대로 가면 앞 끝은 아래 변
-        self.assertEqual(n.lead_points("RED@198,174;w=69;h=40;bx=164;by=155")[0][2], 194.0)
+    def see(self, text):
+        self.node.tracks = {}
+        self.node.on_blocks(type("M", (), {"data": text})())
 
-    def test_feed_runs_until_lead_is_near(self):
+    def test_partial_part_keeps_feeding(self):
         n = self.node
-        n.on_blocks(type("M", (), {"data": "RED@198,214;w=69;h=40;bx=164;by=195"})())
-        self.assertFalse(n.lead_in_zone())                             # 일부만 보여도 공급을 이어 간다(예전엔 여기서 섰다)
-        n.on_blocks(type("M", (), {"data": "RED@198,195;w=69;h=80;bx=164;by=165"})())
-        self.assertTrue(n.lead_in_zone())                              # 앞 끝이 10 px 앞: 멈추고 한 번 맞춘다
-        self.assertEqual(n.group_value([165.0, 170.0]), 165.0)        # 두 덩어리면 가장 앞선 끝
+        # H(세로 80)가 아래 끝(234)에 걸려 위 40 px만 보인다: 보이는 가운데 214는 202처럼 가까워도 믿지 않는다
+        self.see("RED@198,203;w=69;h=60;bx=164;by=175")
+        self.assertFalse(n.lead_in_zone())
+        self.see("RED@198,194;w=69;h=78;bx=164;by=155")             # 155~232: 아래 끝에서 떨어져 다 들어왔다
+        self.assertTrue(n.lead_in_zone())                            # 가운데가 12 px 안: 멈추고 가운데로 맞춘다
+        self.assertEqual(n.target(), 193.0)                          # 서는 자리는 예전 그대로
+
+    def test_cylinder_stops_when_fully_in(self):
+        n = self.node
+        self.see("BLUE@198,215;w=124;h=40;bx=136;by=195")           # 원기둥(세로 52)이 아래 끝에 걸림
+        self.assertFalse(n.lead_in_zone())
+        self.see("BLUE@198,204;w=124;h=52;bx=136;by=178")           # 178~229: 다 들어왔고 가운데 204
+        self.assertTrue(n.lead_in_zone())
+
+    def test_long_part_stops_near_exit(self):
+        n = self.node
+        self.see("RED@198,193;w=69;h=83;bx=164;by=153")             # 영역보다 길어 늘 아래 끝에 걸림
+        self.assertTrue(n.lead_in_zone())                            # 앞 끝이 롤러 쪽 끝에 오면 선다
+
+    def test_without_box_falls_back_to_center(self):
+        n = self.node
+        self.see("OBJ@198,215")
+        self.assertFalse(n.lead_in_zone())
+        self.see("OBJ@198,204")
+        self.assertTrue(n.lead_in_zone())
 
     def test_center_mode_unchanged(self):
         n = self.node
         n.align_on = "center"
-        self.assertEqual(n.target(), 193.0)
+        self.see("RED@198,203;w=69;h=60;bx=164;by=175")
+        self.assertTrue(n.lead_in_zone())                            # 예전 방식은 보이는 가운데로 선다
         self.assertEqual(n.group_value([180.0, 200.0]), 190.0)
-
 
 
 @unittest.skipUnless(HAVE_ROS, "rclpy를 불러올 수 없다")

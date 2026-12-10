@@ -128,31 +128,13 @@ def line_params(line_name):
 
 
 def stop_gap(got, line_cfg):
-    """보인 부품(이름, u, v, 모양 값) 여러 장이 라인의 자동 정렬 자리에서 벨트 방향으로 비킨 픽셀과 그 자리.
-    라인이 앞 끝으로 세우면(align_on: lead) 둘레 사각형(bx·by·w·h)의 앞 끝을, 아니면 가운데를 본다.
-    정렬 자리나 앞 끝 값이 없으면 (None, None)이다."""
-    axis_x = line_cfg.get("axis", "y") == "x"
-    if not got:
+    """보인 부품(이름, u, v, …) 여러 장의 가운데값이 라인의 자동 정렬 자리에서 벨트 방향으로 비킨 픽셀과 그 자리.
+    라인 설정에 정렬 자리가 없으면 (None, None)이다."""
+    i, key = (1, "center_x") if line_cfg.get("axis", "y") == "x" else (2, "center_y")
+    if key not in line_cfg or not got:
         return None, None
-    if line_cfg.get("align_on") == "lead":
-        if "lead_target" not in line_cfg:
-            return None, None
-        start, size = ("bx", "w") if axis_x else ("by", "h")
-        ahead = float(line_cfg.get("px_per_mm", 1.0)) * float(line_cfg.get("camera_direction", -1)) > 0
-        vals = []
-        for g in got:
-            sh = g[3] if len(g) > 3 else {}
-            if start not in sh or size not in sh:
-                return None, None
-            vals.append(sh[start] + sh[size] - 1 if ahead else sh[start])
-        target = float(line_cfg["lead_target"])
-    else:
-        i, key = (1, "center_x") if axis_x else (2, "center_y")
-        if key not in line_cfg:
-            return None, None
-        vals = [float(g[i]) for g in got]
-        target = float(line_cfg[key])
-    vals.sort()
+    vals = sorted(float(g[i]) for g in got)
+    target = float(line_cfg[key])
     return vals[len(vals) // 2] - target, target
 
 

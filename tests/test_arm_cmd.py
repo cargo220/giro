@@ -291,13 +291,6 @@ class SortCommandTest(unittest.TestCase):
         off = [("BLUE", 198, 172, dict(self.SHAPE)) for _ in range(15)]     # 손으로 놓아 정렬 자리 위
         self.assertEqual(self.run_learn(off), (1, False))
 
-    def test_stop_gap_lead(self):
-        line = {"axis": "y", "px_per_mm": -1.28, "camera_direction": 1, "align_on": "lead", "lead_target": 155.0}
-        got = [("RED", 198, 195, {"by": 156.0, "h": 80.0}), ("RED", 198, 195, {"by": 155.0, "h": 80.0}),
-               ("RED", 198, 195, {"by": 155.0, "h": 80.0})]
-        self.assertEqual(arm_cmd.stop_gap(got, line), (0.0, 155.0))      # 가운데(195)가 아니라 앞 끝(155)을 본다
-        self.assertEqual(arm_cmd.stop_gap([("RED", 198, 195, {})], line), (None, None))
-
     def test_stop_gap(self):
         got = [("RED", 120, v, {}) for v in (190, 191, 199)]
         self.assertEqual(arm_cmd.stop_gap(got, {"axis": "y", "center_y": 193.0}), (-2.0, 193.0))
