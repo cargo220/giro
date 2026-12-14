@@ -10,7 +10,7 @@
 #   python3 capture_dataset.py --part P003 --exposure 8333 16667   # 한 번 저장에 노출마다 한 장(형광등 주기의 정수배)
 #   python3 capture_dataset.py --part P003 --kind dent --depth 0.6 --width 10
 #   python3 capture_dataset.py --part C001 --auto 0.5 --count 40   # 0.5초마다 저장. 벨트로 훑을 때
-#   python3 capture_dataset.py --part M001 --camera cam2           # 두 번째 카메라. 장비 기록은 rig-cam2.json
+#   python3 capture_dataset.py --part M001 --camera cam2           # 두 번째 카메라
 #   python3 capture_dataset.py --part M001 --turn 15               # 롤러 위 머플러를 15°씩 돌리며 한 바퀴(24장). t로 시작
 #
 # 키 (터미널에서. --view면 창에서도 받는다)
@@ -34,7 +34,6 @@
 # 함몰은 깊이와 폭, 긁힘은 길이가 있어야 저장한다. 링은 깊이가 아니라 기울기를 보기 때문이다.
 # 저장은 키를 누른 뒤 새로 찍힌 프레임으로 한다. 손이 화면에 있던 프레임은 들어가지 않는다.
 # 처음 쓰는 부품이면 종류·색·광택을 물어 dataset/parts/<부품 ID>.json을 만든다.
-# 장비 기록(cam1은 dataset/rig.json, 다른 카메라는 dataset/rig-<카메라>.json)은 없으면 틀을 만들고 멈춘다.
 #
 # 프레임은 RGB565 그대로 받아 RGB888 PNG로 남긴다. 5·6비트를 8비트로 늘린 것이라 잃는 값이 없다.
 # 미리보기 창의 글자는 창에만 그리고 저장하는 프레임에는 넣지 않는다.
@@ -54,7 +53,7 @@ import numpy as np
 from board_script import strip_comments
 from term_keys import Terminal
 from dataset_meta import (DEFECT_KINDS, FINISHES, FRAMES, PART_ID_RE, PART_TEMPLATE, PART_TYPES,
-                          RIG_TEMPLATE, check_rig, load_json, part_path, rig_path, write_json)
+                          load_json, part_path, write_json)
 
 BOARD_SCRIPT = Path(__file__).with_name("camera-capture.py")
 # 표본 픽셀과 이만큼 넘게 다르면 바이트 순서를 믿지 않는다. 5비트를 8비트로 늘리는 반올림 차이보다 크다.
@@ -89,33 +88,45 @@ class FrameParser:
             line = line.strip()
             if not line:
                 continue
-            head, _, rest = line.partition(" ")
-            if head == "FRAME":
+            try:
+                self._line(line, frames, messages)
+            except ValueError:
+                # 시리얼에서 글자가 빠지거나 섞인 줄(2026-12-14: ROW의 base64가 깨져 도구가 죽음)이다.
+                # 그 프레임은 END에서 버리고(깨진 프레임으로 센다) 다음 프레임부터 다시 받는다.
+                # 회전 촬영은 다음 성한 프레임으로 찍는다.
                 if self.cur is not None:
+                    self.cur["bad"] = True
+                else:
                     self.broken += 1
-                seq, w, h, expo, gain = rest.split()
-                # 보드는 찍자마자 FRAME 줄을 낸다. 이 줄이 온 때를 찍힌 때로 본다.
-                self.cur = {"seq": int(seq), "width": int(w), "height": int(h),
-                            "exposure_us": int(expo), "gain_db": float(gain), "t": time.time(),
-                            "samples": [], "rows": [None] * int(h)}
-            elif head == "PX" and self.cur is not None:
-                self.cur["samples"].append(tuple(int(v) for v in rest.split()))
-            elif head == "ROW" and self.cur is not None:
-                y, data = rest.split(" ", 1)
-                row = base64.b64decode(data)
-                y = int(y)
-                if len(row) == self.cur["width"] * 2 and 0 <= y < self.cur["height"]:
-                    self.cur["rows"][y] = row
-            elif head == "END":
-                cur, self.cur = self.cur, None
-                if cur is None or cur["seq"] != int(rest) or any(r is None for r in cur["rows"]):
-                    self.broken += 1
-                    continue
-                cur["raw"] = b"".join(cur.pop("rows"))
-                frames.append(cur)
-            else:
-                messages.append(line)
         return frames, messages
+
+    def _line(self, line, frames, messages):
+        head, _, rest = line.partition(" ")
+        if head == "FRAME":
+            if self.cur is not None:
+                self.broken += 1
+            seq, w, h, expo, gain = rest.split()
+            # 보드는 찍자마자 FRAME 줄을 낸다. 이 줄이 온 때를 찍힌 때로 본다.
+            self.cur = {"seq": int(seq), "width": int(w), "height": int(h),
+                        "exposure_us": int(expo), "gain_db": float(gain), "t": time.time(),
+                        "samples": [], "rows": [None] * int(h)}
+        elif head == "PX" and self.cur is not None:
+            self.cur["samples"].append(tuple(int(v) for v in rest.split()))
+        elif head == "ROW" and self.cur is not None:
+            y, data = rest.split(" ", 1)
+            row = base64.b64decode(data, validate=True)
+            y = int(y)
+            if len(row) == self.cur["width"] * 2 and 0 <= y < self.cur["height"]:
+                self.cur["rows"][y] = row
+        elif head == "END":
+            cur, self.cur = self.cur, None
+            if cur is None or cur.get("bad") or cur["seq"] != int(rest) or any(r is None for r in cur["rows"]):
+                self.broken += 1
+                return
+            cur["raw"] = b"".join(cur.pop("rows"))
+            frames.append(cur)
+        else:
+            messages.append(line)
 
 
 def rgb565_to_rgb(raw, width, height, order):
@@ -178,22 +189,10 @@ def board_source(exposures, camera=None):
     text, n = re.subn(r"^EXPOSURES_US = .*$", "EXPOSURES_US = %s" % value, text, flags=re.M)
     if n != 1:
         raise SystemExit("%s에서 EXPOSURES_US 줄을 찾지 못했다" % BOARD_SCRIPT.name)
-    rgb = [float(v) for v in re.search(r"^RGB_GAIN_DB = \((.+)\)$", text, re.M).group(1).split(",")]
+    # 채널 게인을 None으로 두면(새 cam1, 2026-12-14) 켤 때의 자동 화이트밸런스 값으로 잠그니 기록할 고정값이 없다
+    found = re.search(r"^RGB_GAIN_DB = \((.+)\)$", text, re.M)
+    rgb = [float(v) for v in found.group(1).split(",")] if found else None
     return strip_comments(text), rgb
-
-
-def ready_rig(camera):
-    """그 카메라의 장비 기록을 읽는다. 없으면 틀을 만들고, 빈 칸이 있으면 알려 주고 None을 돌려준다."""
-    path = rig_path(camera)
-    if not path.exists():
-        write_json(path, RIG_TEMPLATE)
-        print("장비 기록 틀을 만들었다: %s  채운 뒤 다시 실행한다" % path)
-        return None
-    rig = load_json(path)
-    problems = check_rig(rig)
-    for p in problems:
-        print(p)
-    return None if problems else rig
 
 
 def pick(answer, choices):
@@ -320,10 +319,9 @@ class Turner:
 
 
 class Capture:
-    def __init__(self, args, term, rig, rgb_gain, fw):
+    def __init__(self, args, term, rgb_gain, fw):
         self.args = args
         self.term = term
-        self.rig = rig
         self.rgb_gain = rgb_gain
         self.fw = fw
         self.part = args.part
@@ -442,7 +440,6 @@ class Capture:
             "firmware": list(self.fw) if self.fw else None,
             "label": req["label"],
             "belt_mm": req["belt_mm"],
-            "rig": self.rig,
             "note": req["note"],
         })
         self.saved += 1
@@ -639,9 +636,6 @@ def main():
         # 키로 값을 고칠 수 없으니 한 장도 저장하지 못한 채 돌게 된다. 시작 전에 멈춘다.
         print(problem.replace("(d)", "(--depth)").replace("(w)", "(--width)").replace("(l)", "(--length)"))
         return 2
-    rig = ready_rig(args.camera)
-    if rig is None:
-        return 1
     ok, msg = ensure_part(args.part, plain_ask if interactive else None)
     print(msg)
     if not ok:
@@ -677,7 +671,7 @@ def main():
     parser = FrameParser()
     last_error = 0.0
     with (Terminal() if interactive else Headless()) as term:
-        cap = Capture(args, term, rig, rgb_gain, fw)
+        cap = Capture(args, term, rgb_gain, fw)
         cap.turner = turner
         try:
             cam.stop()

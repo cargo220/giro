@@ -116,7 +116,7 @@ class CaptureTurnTest(unittest.TestCase):
 
     def test_turn_saves_angle_and_belt(self):
         term = Quiet()
-        cap = cd.Capture(make_args(), term, {"board": "test"}, [0.0, 0.0, 0.0], None)
+        cap = cd.Capture(make_args(), term, [0.0, 0.0, 0.0], None)
         belt = FakeBelt()
         cap.turner = cd.Turner(belt, 15.0, -4.71, settle=0.0, feed_mm_min=900)
         cap.auto = True
@@ -142,7 +142,7 @@ class CaptureTurnTest(unittest.TestCase):
 
     def test_dent_without_values_does_not_start(self):
         term = Quiet()
-        cap = cd.Capture(make_args(kind="dent"), term, {}, [0.0, 0.0, 0.0], None)
+        cap = cd.Capture(make_args(kind="dent"), term, [0.0, 0.0, 0.0], None)
         cap.turner = cd.Turner(FakeBelt(), 15.0, -4.71, settle=0.0, feed_mm_min=900)
         cap.toggle_turn(time.time())
         self.assertFalse(cap.turner.on)
@@ -150,7 +150,7 @@ class CaptureTurnTest(unittest.TestCase):
 
     def test_without_turn_option(self):
         term = Quiet()
-        cap = cd.Capture(make_args(), term, {}, [0.0, 0.0, 0.0], None)
+        cap = cd.Capture(make_args(), term, [0.0, 0.0, 0.0], None)
         cap.on_key("t")
         self.assertIn("--turn", term.said[-1])
 
