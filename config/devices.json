@@ -11,8 +11,8 @@
   },
   "cameras": {
     "cam1": {
-      "port": "/dev/serial/by-id/usb-OpenMV_OpenMV_Virtual_Comm_Port_in_FS_Mode_337A32693233-if00",
-      "note": "임시 배정(2026-12-03): 일련번호 337A32693233. 일련번호 이름이라 어느 포트에 꽂아도 같은 카메라다"
+      "port": "/dev/serial/by-id/usb-OpenMV_OpenMV_Virtual_Comm_Port_in_FS_Mode_387E355A3330-if00",
+      "note": "2026-12-14 라인1 카메라 교체: 일련번호 387E355A3330(예전 cam1은 337A32693233). 일련번호 이름이라 어느 포트에 꽂아도 같은 카메라다"
     },
     "cam2": {
       "port": "/dev/serial/by-id/usb-OpenMV_OpenMV_Virtual_Comm_Port_in_FS_Mode_337B327C3233-if00",

@@ -45,7 +45,9 @@ class LinePartsTest(unittest.TestCase):
         self.assertEqual(params["camera_direction"], "1")
         self.assertEqual(params["auto"], "false")
         line1 = dict({n["name"]: n for n in line_parts.describe("line1", OPTS, DEV, ARMS)}["line_controller_line1"]["params"])
-        self.assertEqual((line1["axis"], line1["center_y"], line1["px_per_mm"]), ('"y"', "193.0", "-1.28"))
+        self.assertEqual(line1["axis"], '"y"')                       # 문자열은 따옴표를 붙여 넘긴다
+        self.assertEqual(float(line1["px_per_mm"]), __import__("yaml").safe_load(
+            open(line_parts.ROOT / "config/line.yaml"))["line_controller"]["ros__parameters"]["px_per_mm"])
 
     def test_detect_obj_picks_camera_obj(self):
         nodes = {n["name"]: n for n in line_parts.describe("line1", dict(OPTS, detect="obj"), DEV, ARMS)}

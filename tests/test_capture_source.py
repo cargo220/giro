@@ -22,6 +22,10 @@ class CaptureSourceTest(unittest.TestCase):
         compile(text, "board", "exec")
         self.assertRegex(text, r"(?m)^EXPOSURES_US = \(8333, 16667,\)$")
         self.assertRegex(text, r"(?m)^GAIN_DB = 0\.0$")
+        # 새 cam1(2026-12-14)은 채널 게인을 고정하지 않고 켤 때의 자동 화이트밸런스로 잠근다
+        self.assertRegex(text, r"(?m)^RGB_GAIN_DB = None$")
+        self.assertIsNone(rgb)
+        text, rgb = capture_dataset.board_source([8333], "cam2")          # 예전 보드는 고정값 그대로
         self.assertEqual(rgb, [64.4, 60.0, 63.7])
 
     def test_gain_after_exposure(self):

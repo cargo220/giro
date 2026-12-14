@@ -208,11 +208,29 @@ def start_sensor():
     # 게인 → 노출 → 게인 순서로 잠근다(2026-12-10 cam1). 처음 게인을 고정할 때 노출이 자동 값(7600 µs)으로
     # 돌아가고, 노출을 고정하면 게인이 0 dB로 돌아가서다. 그래서 노출 앞에서 자동 게인을 끄고, 노출 뒤에 값을 넣는다.
     sensor.set_auto_gain(False, gain_db=GAIN_DB)
-    try:
-        sensor.set_auto_whitebal(False, rgb_gain_db=RGB_GAIN_DB)
-    except Exception:
+    if RGB_GAIN_DB is None:
+        # 켤 때 2초 동안 돈 자동 화이트밸런스 값 그대로 잠근다. 2026-12-14 새 cam1 보드(펌웨어 4.4.3)는 고정 채널 게인이
+        # 실제로 먹어서 파랑이 절반으로 줄어 화면이 누렇고 빨강을 노랑으로 읽었다(예전 보드는 먹지 않아 이 동작과 같았다).
         sensor.set_auto_whitebal(False)
-        print("채널 게인을 쓰지 못함")
+        try:
+            # 자동 화이트밸런스는 색만이 아니라 밝기까지 낮춘다(새 cam1: R·G −6 dB, B −3 dB로 잠겨 화면 밝기가 반 아래).
+            # 세 채널 비율(색)은 두고, 가장 낮은 채널이 0 dB가 되게 함께 올려 밝기를 되돌린다.
+            g = sensor.get_rgb_gain_db()
+            lift = -min(g)
+            if lift > 0.1:
+                sensor.set_auto_whitebal(False, rgb_gain_db=tuple(v + lift for v in g))
+        except Exception:
+            pass
+    else:
+        try:
+            sensor.set_auto_whitebal(False, rgb_gain_db=RGB_GAIN_DB)
+        except Exception:
+            sensor.set_auto_whitebal(False)
+            print("채널 게인을 쓰지 못함")
+    try:
+        print("화이트밸런스 채널 게인: %s dB" % (sensor.get_rgb_gain_db(),))
+    except Exception:
+        pass
     sensor.set_auto_exposure(False, exposure_us=EXPOSURE_US)
     sensor.set_auto_gain(False, gain_db=GAIN_DB)
     sensor.skip_frames(time=300)
