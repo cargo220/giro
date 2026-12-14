@@ -30,15 +30,18 @@ sys.path.insert(0, str(ROOT))
 import cylinder_ad as ad  # noqa: E402
 from cylinder_judge import cylinder_color  # noqa: E402
 
-MODES = ad.MODES + ("gap",)      # gap: 반사 띠 끊김 규칙 판정(학습 없음, 원래 화면 px)
+MODES = ad.MODES + tuple(ad.RATIO_MODES) + ("gap",)   # …r: 바퀴 가운데값으로 나눈 비율, gap: 띠 끊김 규칙(원래 화면 px)
 GAP_ADD = 2.0                    # gap 기준값은 정상 최대 × MARGIN과 정상 최대 + GAP_ADD px 가운데 큰 값
 # 기준값 여유. 2026-12-14 새 사진에서 정상 바퀴를 JPEG(품질 70, 현장 화면 흉내)로 누르면 self 점수가 기준의 1.11배까지
 # 올라 1.15로는 헛경보가 났다. 정상 사진만 보고 1.3으로 올렸다(불량품 점수로 고른 값이 아니다).
 MARGIN = 1.3
+# 비율 방식(…r) 여유. 흔들기 시험(train/cylinder_robust.py)에서 흐림 σ2~3이면 정상 selfr 점수가 1.3 기준의 1.10~1.15배까지
+# 올라, 1.3 × 1.15 ≈ 1.5로 잡았다(정상 사진만 보고 정한 값).
+MARGIN_R = 1.5
 CORESET_RATIO = 0.1
 CORESET_MIN = 1500
 # 판정 기본 방식을 고르는 순서. 합성 찍힘 성적이 같으면 앞의 것(학습 사진과 현장 사진 차이에 강한 쪽)을 고른다.
-PREFER = ("selfz", "bothz", "self", "both", "trainz", "train")
+PREFER = ("selfr", "self", "bothr", "both", "selfz", "bothz", "trainz", "train")
 SYNTH = (("shift", 3.0), ("shift", 6.0), ("break", 0.0))
 
 
@@ -169,6 +172,9 @@ def score_turn(feat, angles, shapes, cfg, bank, crops):
     for m, mp in maps.items():
         v, where = ad.frame_scores(mp, inner)
         res[m] = {"scores": [float(a) for a in v], "where": where}
+    for rm, base in ad.RATIO_MODES.items():
+        if base in res:
+            res[rm] = {"scores": [float(a) for a in ad.turn_ratio(res[base]["scores"])], "where": res[base]["where"]}
     g, _ = ad.streak_gap(crops, shapes, cfg)
     res["gap"] = {"scores": [float(a) for a in g], "where": None}
     return res, maps
@@ -220,9 +226,15 @@ def main(argv=None):
             normal[t.type].append(t)
     if not normal:
         raise SystemExit("정상 바퀴가 없다")
+    for t in turns:
+        t.health = ad.turn_health(t.frames, t.crops, t.shapes, cfg)
+    href = {T: ad.health_ref([t.health for t in ts]) for T, ts in normal.items()}
+    href["_all"] = ad.health_ref([t.health for ts in normal.values() for t in ts])
 
-    report = {"device": device, "cfg": cfg, "params": ad.params(), "margin": MARGIN, "turns": {}, "thresholds": {},
-              "synthetic": [], "ng": {}, "false_alarm": {}}
+    report = {"device": device, "cfg": cfg, "params": ad.params(), "margin": MARGIN, "margin_ratio": MARGIN_R,
+              "turns": {}, "thresholds": {}, "synthetic": [], "ng": {}, "false_alarm": {}, "health_ref": href,
+              "health": {t.key: {"value": t.health, "check": ad.health_check(t.health, href.get(t.type) or href["_all"])}
+                         for t in turns}}
     rng = np.random.default_rng(0)
     inset = cfg["inset"]
 
@@ -276,7 +288,9 @@ def main(argv=None):
         vals = [s for k in keys for s in (held[k].get(mode) or {}).get("scores", [])]
         if not vals:
             return None
-        return max(max(vals) * MARGIN, max(vals) + GAP_ADD) if mode == "gap" else max(vals) * MARGIN
+        if mode == "gap":
+            return max(max(vals) * MARGIN, max(vals) + GAP_ADD)
+        return max(vals) * (MARGIN_R if mode in ad.RATIO_MODES else MARGIN)
 
     all_keys = list(held)
     thresholds = {}
@@ -291,13 +305,13 @@ def main(argv=None):
                     continue
                 thr = thr_from(others, m)
                 src = "같은 종류"
-                if thr is None and (m.startswith("self") or m == "gap"):     # self·gap은 종류와 상관없이 견줄 수 있다
+                if thr is None and (m.startswith("self") or m == "gap"):     # self 계열·gap은 종류와 상관없이 견줄 수 있다
                     thr, src = thr_from([k for k in all_keys if k != t.key], m), "모든 종류"
                 sc = held[t.key][m]["scores"]
                 fa[m] = None if thr is None else {"thr": thr, "src": src, "over": int(sum(s > thr for s in sc)),
                                                   "n": len(sc), "turn_ng": bool(max(sc) > thr)}
             report["false_alarm"][t.key] = fa
-    thresholds["_any"] = {m: thr_from(all_keys, m) for m in ("self", "selfz", "gap")}
+    thresholds["_any"] = {m: thr_from(all_keys, m) for m in ("self", "selfz", "selfr", "gap")}
     report["thresholds"] = thresholds
     report["jpeg"] = {"quality": args.jpeg, "turns": {}}
     for k, rj in jpeg_held.items():
@@ -370,7 +384,7 @@ def main(argv=None):
                 "turns": {T: [t.key for t in ts] for T, ts in normal.items()},
                 "frames_root": args.frames, "report": str(out / "report.json")}
         ad.save_model(args.model, {T: b for T, b in banks.items() if b is not None}, thresholds, cfg, info,
-                      default_mode, colors)
+                      default_mode, colors, href)
         print("모델 저장: %s (기본 방식 %s)" % (args.model, default_mode))
     return 0
 
@@ -381,8 +395,20 @@ def fmt(v, f="%.2f"):
 
 def summary_md(rep):
     L = ["# 원기둥 이상 탐지 평가", "",
-         "여유 MARGIN %.2f. train·self·both는 칸 특징 거리, …z는 같은 바퀴 같은 자리로 정규화한 값. 기본 방식 **%s**." % (
-             rep["margin"], rep.get("default_mode")), ""]
+         "여유 MARGIN %.2f(비율 방식 %.2f). train·self·both는 칸 특징 거리, …z는 같은 바퀴 같은 자리로 정규화한 값, "
+         "…r은 사진 점수를 바퀴 가운데값으로 나눈 비율. 기본 방식 **%s**." % (
+             rep["margin"], rep.get("margin_ratio", rep["margin"]), rep.get("default_mode")), ""]
+    if rep.get("health"):
+        L += ["## 화면 상태(기준: 종류별 정상 바퀴 가운데값)", "",
+              "| 바퀴 | 상태 | 밝기 비 | 선명도 비 | 자리 이동 px | 띠 이동 px | 띠 기울기 ° | 상자 가로·세로 비 |",
+              "| --- | --- | --- | --- | --- | --- | --- | --- |"]
+        for k, h in rep["health"].items():
+            c = h["check"]
+            L.append("| %s | %s | %s | %s | %s | %s | %s | %s / %s |" % (
+                k, c["status"], fmt(c.get("bright_ratio")), fmt(c.get("sharp_ratio")), fmt(c.get("move_px"), "%.1f"),
+                fmt(c.get("band_px"), "%+.1f"), fmt(c.get("tilt_deg"), "%+.1f"), fmt(c.get("size_w_ratio")),
+                fmt(c.get("size_h_ratio"))))
+        L.append("")
     L += ["## 방식별 요약", "", "| 방식 | 정상 헛경보(장) | 합성 찍힘 잡음 |", "| --- | --- | --- |"]
     for m, s in rep.get("mode_summary", {}).items():
         L.append("| %s | %s | %d/%d |" % (m, fmt(s["false_alarm"], "%d"), s["synth_hits"], s["synth_n"]))
