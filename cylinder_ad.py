@@ -33,7 +33,7 @@ MODEL_PATH = ROOT / "models" / "cylinder_ad.pt"
 CONFIG_PATH = ROOT / "config" / "cylinder.json"
 YOLO_CANDIDATES = [ROOT / "models" / "yolov8n.pt", Path("/home/lee/eclipse/yolov8n.pt")]
 
-DEFAULT_CFG = {"search": [60, 0, 320, 150], "sat_min": 90, "val_min": 60, "min_area": 1200,
+DEFAULT_CFG = {"search": [60, 0, 320, 150], "sat_min": 90, "val_min": 60, "min_area": 1200, "min_fill": 0.45,
                "inset": [1, 2], "crop": [160, 72], "scale": 3}
 STRIDE = 8                      # 층 4의 stride
 FEAT_LAYERS = (4, 6)
@@ -91,6 +91,10 @@ def find_cylinder(rgb, cfg, with_mask=False):
         return None
     x, y, w, h, area = (int(v) for v in st)
     if area < cfg["min_area"]:
+        return None
+    if area < cfg.get("min_fill", 0.0) * w * h:
+        # 덩어리가 상자를 조금만 채우면 원기둥이 아니다. 새 cam1(2026-12-14)에서는 빈 롤러의 노란 띠·주황빛 롤러가
+        # 121×50 상자에 20~35%만 차는 덩어리로 잡혔다. 원기둥은 64~67%를 채운다.
         return None
     box = (x, y, w, h, area)
     if not with_mask:
@@ -541,7 +545,7 @@ def health_check(h, ref, limits=HEALTH_LIMITS):
     return out
 
 
-FIND_KEYS = ("search", "sat_core", "sat_min", "val_min", "grow", "min_area", "inset")   # 다시 학습하지 않고 바꿔도 되는 찾기 값
+FIND_KEYS = ("search", "sat_core", "sat_min", "val_min", "grow", "min_area", "min_fill", "inset")   # 다시 학습하지 않고 바꿔도 되는 찾기 값
 
 
 def judge_cfg(model, camera="cam1", config_path=CONFIG_PATH):
