@@ -22,7 +22,8 @@
         -1.0,
         0.0
       ],
-      "camera_mirror": true
+      "camera_mirror": true,
+      "travel_max_mm": 106.0
     }
   },
   "feed_mm_min": 2000,

@@ -262,7 +262,7 @@ class CellCoreTest(unittest.TestCase):
 
     def test_failed_foreign_job_keeps_hold_while_arm_move_queued(self):
         ctrl, ser, clock = self.ctrl, self.ser, self.clock
-        self.cfg["arms"]["arm1"]["safe_z_mm"] = 250.0             # 첫 올림이 실제로 움직이게 한다
+        self.cfg["arms"]["arm1"]["safe_z_mm"] = 260.0             # 첫 올림이 실제로 움직이게 한다(지금 230.7 + 접근 20보다 높게)
         calls = []
         ctrl.request_hold = lambda line, holder, on: calls.append((clock(), line, on))
         ctrl.foreign_held = lambda line, holder: True
@@ -275,7 +275,7 @@ class CellCoreTest(unittest.TestCase):
         moved_at = None
         while clock() < 25.0:
             run(ctrl, clock, TICK)
-            if moved_at is None and abs(ser.pose["z"] - 250.0) < 0.01:
+            if moved_at is None and abs(ser.pose["z"] - 260.0) < 0.01:
                 moved_at = clock()
         releases = [t for t, line, on in calls if not on]
         self.assertIsNotNone(moved_at)

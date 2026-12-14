@@ -115,6 +115,31 @@ class PlanJobTest(unittest.TestCase):
         steps = cj.plan_job({"op": "move", "name": "rework"}, HERE, S, POSES, None, "line1")
         self.assertEqual([st[1]["z"] for st in steps], [150.0, 150.0, 70.0])
 
+    def test_move_from_high_does_not_go_diagonal(self):
+        # 2026-12-14: 원점(Z 195.7)에서 g pick_cyl로 가면 대각선으로 내려가며 다가갔다. 낮춘 위 조명에 닿지 않게
+        # 상한(travel_max_mm)까지 제자리에서 곧게 내려온 뒤 옮기고, 목표 위에서 곧게 내린다.
+        home = dict(HERE, pose=dict(HERE["pose"], x=198.7, y=0.0, z=195.7))
+        steps = cj.plan_job({"op": "move", "name": "rework"}, home, dict(S, travel_max_mm=160.0), POSES, None, "line1")
+        moves = [st[1] for st in steps if st[0] == "move"]
+        self.assertEqual([m["z"] for m in moves], [160.0, 160.0, 70.0])
+        self.assertEqual((moves[0]["x"], moves[0]["y"]), (198.7, 0.0))           # 제자리
+        self.assertEqual((moves[1]["x"], moves[1]["y"]), (moves[2]["x"], moves[2]["y"]))   # 목표 바로 위에서 곧게
+
+    def test_leaving_a_low_spot_lifts_by_approach_first(self):
+        # 2026-12-14: pick_cyl(Z 73.9)에서 g poly_drop으로 가면 1 mm만 들고 옆으로 가 컵이 원기둥을 끌어 돌렸다
+        s = dict(S, safe_z_mm=74.9, approach_mm=20.0, travel_max_mm=106.0)
+        at_cyl = dict(HERE, pose=dict(HERE["pose"], x=45.7, y=-189.0, z=73.9))
+        poses = {"poly_drop": {"pose": dict(POSES["rework"]["pose"], x=193.7, y=-70.0, z=51.4)}}
+        steps = cj.plan_job({"op": "move", "name": "poly_drop"}, at_cyl, s, poses, None, "line1")
+        moves = [st[1] for st in steps if st[0] == "move"]
+        self.assertEqual((moves[0]["x"], moves[0]["y"], moves[0]["z"]), (45.7, -189.0, 93.9))   # 제자리에서 20 mm 곧게 든다
+        self.assertEqual(moves[1]["z"], 93.9)
+        self.assertEqual(moves[2]["z"], 51.4)
+        # 롤러(86.2)에서 떠날 때는 상한(106) 때문에 106까지만 든다
+        on_roller = dict(HERE, pose=dict(HERE["pose"], z=86.2))
+        steps = cj.plan_job({"op": "move", "name": "poly_drop"}, on_roller, s, poses, None, "line1")
+        self.assertEqual(steps[0][1]["z"], 106.0)
+
     def test_state_gates(self):
         for state, op, word in [("Hold", "home", "Hold"), ("Idle", "resume", "Hold일 때만"),
                                 ("Alarm", "move", "Alarm"), ("Hold", "jog", "Hold")]:
@@ -143,13 +168,15 @@ class PlanJobTest(unittest.TestCase):
         pick = {"op": "pick_place", "pick": {"x": 230.0, "y": 10.0, "z": 55.0}, "place": {"name": "rework"}}
         high = dict(HERE, pose=dict(HERE["pose"], z=200.0))
         steps = cj.plan_job(pick, high, S, POSES, CALIB, "line1")
-        self.assertEqual(steps[0][1]["z"], 200.0)                # 지금이 더 높으면 내려가지 않고 그 높이에서 간다
+        self.assertEqual(steps[0][1]["z"], 220.0)                # 상한이 없으면 지금 + 접근까지 곧게 든다
+        steps = cj.plan_job(pick, high, dict(S, travel_max_mm=160.0), POSES, CALIB, "line1")
+        self.assertEqual(steps[0][1]["z"], 160.0)                # 상한(위 조명 아래)이 있으면 그 높이로 곧게 내려온다
         # 목표가 safe보다 높으면 옆으로는 목표 높이에서 옮긴다
         poses = {"top": {"pose": dict(POSES["rework"]["pose"], z=180.0)}}
         steps = cj.plan_job({"op": "move", "name": "top"}, HERE, S, poses, None, "line1")
-        self.assertEqual([st[1]["z"] for st in steps], [150.0, 180.0, 180.0])
+        self.assertEqual([st[1]["z"] for st in steps], [200.0, 200.0, 180.0])   # 목표 + 접근까지 곧게 올라 옮긴 뒤 내린다
         steps = cj.plan_job({"op": "move", "name": "top"}, high, S, poses, None, "line1")
-        self.assertEqual([st[1]["z"] for st in steps], [200.0, 180.0, 180.0])
+        self.assertEqual([st[1]["z"] for st in steps], [220.0, 220.0, 180.0])   # 떠나는 자리에서도 접근만큼 든다
         steps = cj.plan_job(dict(pick, place={"name": "top"}), HERE, S, poses, CALIB, "line1")
         z = [st[1]["z"] for st in steps if st[0] == "move"]
         # 놓는 자리가 안전 높이보다 높으면 놓는 높이 + 접근(200)까지 곧게 들고 옮겨 곧게 내려간다
@@ -214,7 +241,7 @@ class PlanJobTest(unittest.TestCase):
     def test_move_to_foreign_spot_above_safe_height_reaches_it(self):
         poses = {"high": {"pose": dict(POSES["rework"]["pose"], z=180.0), "belt": "line2"}}
         steps = cj.plan_job({"op": "move", "name": "high"}, HERE, S, poses, None, "line1")
-        self.assertEqual([st[0] for st in steps], ["move", "move"])   # 안전 높이 위라 그 자리까지 간다
+        self.assertEqual([st[0] for st in steps], ["move", "move", "move"])   # 안전 높이 위라 그 자리까지 간다
         self.assertEqual(steps[-1][1]["z"], 180.0)
 
     def test_pick_place_on_foreign_belt_still_holds_and_descends(self):

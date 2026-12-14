@@ -40,6 +40,8 @@ def settings(cfg, arm):
         # 집은 뒤 들고 옮기는 높이. 없으면 안전 높이로 올라가 옮기고, 있으면 집는 높이·놓는 높이 가운데 높은 쪽
         # + 이 값(mm)까지만 들어 옆으로 옮긴다(2026-12-10 arm2: 원기둥을 20 mm만 들어 바로 롤러로).
         "carry_mm": get("carry_mm"),
+        # 옆으로 옮기는 높이의 상한(mm). 위 조명을 낮춰 높이 옮기면 닿는다(2026-12-14). 없으면 상한 없음.
+        "travel_max_mm": get("travel_max_mm"),
         "joint_feed_deg_min": get("joint_feed_deg_min", DEFAULT_JOINT_FEED),
     }
 
@@ -138,15 +140,33 @@ def _holds(belts, own_line):
     return out
 
 
+def travel_height(s, now_z, target_z):
+    """옆으로 옮기는 높이. 안전 높이, 목표 높이 + 접근(approach_mm), 지금 높이 + 접근 가운데 가장 높은 것이다.
+    - 떠나는 자리에서도 접근만큼 곧게 든다. 2026-12-14: pick_cyl에서 1 mm만 들고 옆으로 가 컵이 원기둥을 끌어 돌렸다.
+    - travel_max_mm(위 조명 아래 높이)을 넘지 않는다. 원점처럼 그보다 높은 데서 출발하면 제자리에서 그 높이로 곧게
+      내려온다(원점 아래는 조명 아래 높이까지 비어 있다고 본다). 다만 안전 높이·목표 + 접근보다 낮게는 깎지 않는다."""
+    base = max(s["safe_z_mm"], target_z + s["approach_mm"])
+    want = max(base, now_z + s["approach_mm"])
+    cap = s.get("travel_max_mm")
+    if cap is not None:
+        try:
+            cap = _num(cap, "travel_max_mm")
+        except ValueError:
+            raise JobRejected("config/arms.json의 travel_max_mm이 숫자가 아니다: %r" % (cap,))
+        want = min(want, max(cap, base))
+    return want
+
+
 def _lift_over(status, s, pose, feed):
-    """지금 XY에서 안전 높이로 올라 → 목표 XY 위로 → 목표 높이로 내린다."""
+    """지금 XY에서 옮기는 높이(travel_height)로 곧게 오르거나 내림 → 그 높이 그대로 목표 XY 위로 → 목표 높이로 곧게 내린다.
+    옮기는 동안 높이가 바뀌지 않아 대각선으로 내려가며 다가가지 않고, 목표에는 바로 위에서 내려간다(2026-12-14 Lee:
+    팔 칸의 g로 원점에서 pick_cyl에 가면 대각선으로 내려가며 다가갔다). 집어서 놓기와 같은 방식이다."""
     safe = _need(s, "safe_z_mm", "안전 높이")
     _check_z(s, pose["z"], "목표")
     _check_z(s, safe, "안전 높이")
     now = status["pose"]
-    first = max(safe, now["z"])         # 지금 높이가 안전 높이보다 높으면 내려가지 않는다
-    travel = max(safe, pose["z"])       # 목표가 더 높으면 옆으로는 그 높이에서 옮긴다
-    return [("move", _lift(now, first), feed),
+    travel = travel_height(s, now["z"], pose["z"])
+    return [("move", _lift(now, travel), feed),
             ("move", dict(pose, z=travel), feed),
             ("move", dict(pose), feed)]
 
@@ -162,10 +182,13 @@ def _plan_move(cmd, status, s, poses, own_line):
                 "c": _num(p.get("c", status["pose"]["c"]), "c")}
     steps = _lift_over(status, s, pose, s["feed_mm_min"])
     if belt and belt != own_line:
-        # 다른 컨트롤러의 벨트 위 자리다. 그 벨트가 돌 수 있으니 내려가지 않고 목표 위
-        # 안전 높이(목표가 더 높으면 목표 높이)에서 멈춘다. 안전 높이 아래로 가지 않으니 벨트를 잡지 않는다.
+        # 다른 컨트롤러의 벨트 위 자리다. 그 벨트가 돌 수 있으니 목표 위 안전 높이(목표가 더 높으면 목표 높이)까지만
+        # 곧게 내려가 멈춘다. 안전 높이 아래로 가지 않으니 벨트를 잡지 않는다.
+        stop_z = max(s["safe_z_mm"], pose["z"])
         steps = steps[:2]
-        if steps[-1][1]["z"] > pose["z"]:
+        if steps[-1][1]["z"] > stop_z:
+            steps.append(("move", dict(pose, z=stop_z), s["feed_mm_min"]))
+        if stop_z > pose["z"]:
             steps.insert(0, ("note", FOREIGN_MOVE_NOTE))
     return steps
 
@@ -201,9 +224,9 @@ def _plan_pick_place(cmd, status, s, poses, calib, own_line):
             steps.append(("move", pose, feed))
             last[0] = key
 
-    # 집으러 가기: 지금 자리에서 곧게 올라(안전 높이·지금 높이·집는 높이 + 접근 가운데 가장 높은 곳),
-    # 그 높이로 집는 자리 위로 옮긴 뒤, 접근 높이까지 빠르게, 집는 높이까지 천천히 곧게 내려간다.
-    go_in = max(safe, now["z"], pick["z"] + up)
+    # 집으러 가기: 지금 자리에서 옮기는 높이(travel_height: 떠나는 자리·집는 자리 모두 접근만큼 위, 조명 아래 상한)로
+    # 곧게 오르거나 내려, 그 높이로 집는 자리 위로 옮긴 뒤, 접근 높이까지 빠르게, 집는 높이까지 천천히 곧게 내려간다.
+    go_in = travel_height(s, now["z"], pick["z"])
     move(_lift(now, go_in), fast)
     move(dict(pick, z=go_in), fast)
     move(dict(pick, z=pick["z"] + up), fast)
