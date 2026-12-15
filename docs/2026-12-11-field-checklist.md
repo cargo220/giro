@@ -1,5 +1,20 @@
 # 2026-12-11 현장 할 일
 
+## 오늘 현장 순서 (2026-12-15, 시연 전날)
+
+판정(원기둥 불량 → `basket_ng`)이 들어간 뒤 첫 현장이다. 새 cam1(387E355A3330)로 찍은 원기둥 사진이 아직 없고 모델은 옛 보드 것이라, **원기둥 사진 → 3301 학습**을 일찍 끝내고 학습이 도는 동안 자리 가르치기를 한다. 옛 보드 사진은 `~/giro-data/frames-cam1-337A32693233/`로 옮겨 두었다(학습이 `dataset/frames`를 통째로 읽어 섞이지 않게).
+
+1. **USB**(2분): PC 4번 자리에 허브(VIA)를 꽂는다(안쪽 허브 2번 구멍 ctrl1, 3번 구멍 ctrl2). `python3 devices.py`에서 ctrl2·cam1이 "(지금 없음)"이 아니어야 한다. cam2·ctrl1은 벨트 2를 쓸 때만.
+2. **셀 띄우고 화면 보기**(10분): `./cell.sh lines:=line1,line2 detect:=color inspect:=true`. 사진 도구는 이 셀이 같이 띄우니 따로 켜지 않는다. 새 cam1이 어둡지 않은지, 빨간 H가 RED로 읽히는지, 로그의 화이트밸런스 채널 게인 줄을 본다. 롤러가 비었으면 `python3 arm_cmd.py arm2 roller empty`.
+3. **집기 확인**(15분): H를 세워 팔을 화면 밖에 둔 채 `python3 arm_cmd.py arm2 ref pick_4_tank`(지금 값은 옮겨 계산한 값이다) → `pick pick_4_tank place poly_drop`. 원기둥을 세워 `pick pick_cyl place roller`.
+4. **자리 셋**(10분, 팔 칸에서 스페이스): `park`, `basket_cyl`, `basket_ng`(3-2절 1번).
+5. **원기둥 새 사진**(30분, 셀을 닫고 4절): M1·M2·M3 `./capture.sh --part M1 --turn 15`로 다시 얹어 가며 두 바퀴씩, NG-M1 `./capture.sh --part NG-M1 --kind dent --depth 1.0 --width 8 --length 11 --turn 7.5`로 두세 바퀴. 첫 바퀴에서 테이프 표시로 미끄럼을 본다(많이 덜 돌면 `config/roller.json` slip과 `config/line.yaml` `rev_mm`).
+6. **3301 학습**(뒤에서): `train/run_3301.sh`. 기다리는 동안 셀을 다시 띄워 7번을 한다.
+7. **U·부메랑**(모양당 10~15분, 3-1절): U는 `pick_4_tank`로 되는지 보고 같이 쓰기, 부메랑은 새 자세와 `ref`. 둘 다 `learn`·`look`.
+8. **판정 확인**(20분, 새 모델이 온 뒤, 3-2절): 정상 하나·NG-M1 하나로 `python3 arm_cmd.py arm2 sort loop`. 판정 줄(점수 ÷ 기준, 정상은 0.9배 밑)과 `ros2 topic echo /line/inspect_photos`(한 바퀴 60장 안팎, 빈 각도 7° 안팎)를 본다. 둘 다 맞으면 판정을 켠 채 시연하고, 아니면 `sort loop nojudge`.
+9. **조명 기준**(5분, `docs/2026-12-14-light-calib.md`): 집기가 맞는 지금 화면으로 `python3 light_calib.py ref --camera dataset/frames/M1`, `ref --light dataset/frames/M1 --type M1`(M2·M3도).
+10. 시간이 남으면 cam2·arm1(아래 7·9번).
+
 ## 다음 현장 순서 (요약, 2026-12-11)
 
 시연은 2026-12-16(수). 현장 시간이 짧으니 cam1을 쓰는 일과 cam2를 쓰는 일을 겹쳐서 한다. 자세한 방법은 괄호 안 절.
@@ -167,10 +182,7 @@
    - `basket_cyl`: 정상 원기둥을 넣을 바구니 위. 원기둥을 놓을 높이에서 저장한다.
    - `basket_ng`: 불량(다시 봐도 모름) 원기둥을 놓을 자리. 없으면 불량 원기둥은 롤러에 남고 sort loop가 알린다.
 2. 셀을 띄우고 벨트 칸에서 `a`로 자동을 켠다. 롤러 상태를 맞춘다(`python3 arm_cmd.py arm2 roller`, 비었으면 `roller empty`).
-3. 다른 터미널에서 검사 사진 모으기를 켠다(ROS 환경, `ROS_DOMAIN_ID=27`).
-   ```
-   python3 inspect_record.py
-   ```
+3. 검사 사진 모으기(`inspect_record.py`)는 셀을 `inspect:=true`로 띄우면 같이 뜬다. 따로 켜지 않는다. 둘이 뜨면 한 검사의 사진이 두 폴더로 나뉘고 사진 상태가 엇갈린다. `inspect:=true` 없이 띄웠으면 셀을 다시 띄운다.
 4. 또 다른 터미널에서 이어서 옮기기를 켜고 `y`.
    ```
    python3 arm_cmd.py arm2 sort loop
@@ -289,7 +301,7 @@ cam2(벨트 2 위 카메라)는 높이와 보는 방향이 cam1과 달라서, �
 - **벨트 칸에 `(카메라 끊김)`이 붙거나 `ref`·`learn`이 "카메라에서 줄이 하나도 오지 않았다"고 한다**: cam1 센서가 멈췄다. 보드가 센서를 다시 켜고(약 6초), 안 되면 셀이 스크립트를 다시 올린다(15초 뒤). 그동안 라인은 벨트를 세우고 기다린다. 40초가 지나도 안 오면 런치 로그의 카메라 오류를 보고 셀을 다시 띄운다.
 - **"포트를 열지 못했다"**: `arm.sh`, `cell.sh`, 라인, IDE 가운데 켜져 있는 것을 끈다.
 - **"블럭이 2개 보인다"**: 손이나 다른 물건이 측정 범위에 들어왔다. 치운다. 빈 롤러나 롤러 밑 벨트가 잡히는 것이면 카메라 화면을 찍어 보고 `camera-obj.py`의 `OBJ_ROI`·밝기 기준을 고친다(`arm.md`의 물건 찾기 설명).
-- **자동 정렬이 원기둥을 롤러 반대쪽으로 보낸다**: 바로 `a`로 끈다. `config/line.yaml`의 `camera_direction`(지금 1)과 `px_per_mm`(지금 −1.28) 부호를 확인한다.
+- **자동 정렬이 원기둥을 롤러 반대쪽으로 보낸다**: 바로 `a`로 끈다. `config/line.yaml`의 `camera_direction`(지금 1)과 `px_per_mm`(지금 −1.12, 2026-12-14 새 cam1) 부호를 확인한다.
 - **"주의: 부품 … 이 기준 자리 … 에서 … px 벗어나 있다"**: 막지는 않고 옮겨 잡아 보낸다. 자주 뜨면 옆으로 벗어났으면 원기둥을 벨트 가운데로 다시 놓는다. 앞뒤로 벗어났으면 라인이 아직 정렬 중이거나 hold가 아닌 것이다.
 - **팔 칸이 "컨트롤러 노드가 없다"로 끝난다**: `r` 엔터로 다시 해 본다.
 - **사진 도구가 "벨트 컨트롤러가 원점 복귀 전(Alarm)"으로 멈춘다**: `./arm.sh --arm arm2`에서 `h` → `y`로 원점 복귀한 뒤 `q`로 닫고 다시 실행한다.
