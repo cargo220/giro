@@ -274,6 +274,172 @@ def show_status(args, cfg):
     return 0
 
 
+HOME_CMDS = {"sim": "$H", "seq": "$HH"}   # 프로토콜 v1.1: $H 모든 축 한꺼번에, $HH 축을 하나씩 차례로
+
+
+def home_arm(args, cfg):
+    """한 팔에 원점 복귀를 보내고, 끝날 때까지 상태와 컨트롤러 줄(경보 글 포함)을 찍는다. 셀은 닫고 쓴다.
+    2026-12-15 arm1이 팔·컨트롤러를 바꿔도 원점 복귀($H, 한꺼번에) 때 A101 hard limit을 냈다. 낮춘 위 조명 아래에서
+    한꺼번에 움직이다 걸리는지 가르려고, 축을 하나씩 도는 $HH도 보낼 수 있게 한다."""
+    arm = cfg["arms"].get(args.arm)
+    if arm is None:
+        print("config/arms.json에 %s가 없다" % args.arm, file=sys.stderr)
+        return 1
+    port = find_belt_port(arm.get("controller") or cfg["port"])
+    address = arm.get("address")
+    ctrl = Controller(open_serial(port, args.baud))
+    try:
+        before = ctrl.query(address, timeout=1.0)
+        print("%s 포트 %s, 시작 상태: %s" % (args.arm, port, "답 없음" if before is None else describe(before)))
+        for line in ctrl.pop_messages():
+            print("  컨트롤러: %s" % line)
+        if before is None:
+            print("팔이 답하지 않아 보내지 않는다. 컨트롤러 전원을 껐다 켠다")
+            return 1
+        cmd = HOME_CMDS[args.mode]
+        print("보냄 %s (%s). 팔 옆에서 보고, 이상하면 정지 버튼" % (
+            cmd, "축을 하나씩 차례로" if args.mode == "seq" else "모든 축을 한꺼번에"))
+        ctrl.send(address, cmd)
+        t0, last, moved = time.time(), None, False
+        while time.time() - t0 < args.timeout:
+            time.sleep(0.5)
+            status = ctrl.query(address, timeout=0.5)
+            for line in ctrl.pop_messages():
+                print("  %5.1f초  컨트롤러: %s" % (time.time() - t0, line))
+            text = "답 없음" if status is None else describe(status)
+            if text != last:
+                print("  %5.1f초  %s" % (time.time() - t0, text))
+                last = text
+            if status is None:
+                continue
+            if status["state"] in ("Home", "Run"):
+                moved = True
+            elif status["state"] == "Alarm" and time.time() - t0 > 2.0:
+                print("Alarm으로 끝났다. 위 컨트롤러 줄이 경보 글이다")
+                return 1
+            elif status["state"] == "Idle" and (moved or time.time() - t0 > 5.0):
+                print("원점 복귀 끝")
+                return 0
+        print("%.0f초 안에 끝나지 않았다" % args.timeout)
+        return 1
+    finally:
+        ctrl.ser.close()
+
+
+SETTING_RE = re.compile(r"^\$(\d+)\s*=\s*(-?[\d.]+)")
+
+
+def parse_settings(lines):
+    """$$ 답 줄에서 {번호: 값}."""
+    out = {}
+    for line in lines:
+        m = SETTING_RE.match(line.strip())
+        if m:
+            out[int(m.group(1))] = float(m.group(2))
+    return out
+
+
+def parse_wanted(items):
+    """["$110=6000", …] → {110: 6000.0}. 모양이 틀리면 ValueError."""
+    out = {}
+    for item in items:
+        m = SETTING_RE.match(item.strip())
+        if not m:
+            raise ValueError("설정은 $번호=값 모양이다: %r" % item)
+        out[int(m.group(1))] = float(m.group(2))
+    return out
+
+
+def settings_plan(current, wanted):
+    """바꿀 것만 [(번호, 지금 값, 새 값)]. 팔이 모르는 번호는 ValueError(오타로 엉뚱한 설정을 쓰지 않게)."""
+    plan = []
+    for key in sorted(wanted):
+        if key not in current:
+            raise ValueError("$%d은 이 팔의 $$에 없다" % key)
+        if abs(current[key] - wanted[key]) > 1e-6:
+            plan.append((key, current[key], wanted[key]))
+    return plan
+
+
+def _read_settings(ctrl, address, wait):
+    ctrl.drain()
+    ctrl.pop_messages()
+    ctrl.send(address, "$$")
+    lines, end = [], time.time() + wait
+    while time.time() < end:
+        lines += [x for x in ctrl._lines() if x and x != "ok"]
+    return lines
+
+
+def write_settings(args, cfg):
+    """한 팔의 설정을 바꾼다. 쓰기 전에 $$로 지금 값을 읽어 찍고, 바뀌는 것만 하나씩 쓰고, 다시 읽어 맞는지 본다.
+    팔 안에 남는 값이니 사람이 정한 값만 쓴다(2026-12-15 Lee: arm1 속도·가속을 arm2 값으로 낮춤)."""
+    arm = cfg["arms"].get(args.arm)
+    if arm is None:
+        print("config/arms.json에 %s가 없다" % args.arm, file=sys.stderr)
+        return 1
+    wanted = parse_wanted(args.values)
+    port = find_belt_port(arm.get("controller") or cfg["port"])
+    address = arm.get("address")
+    ctrl = Controller(open_serial(port, args.baud))
+    try:
+        before = parse_settings(_read_settings(ctrl, address, args.wait))
+        if not before:
+            print("$$ 답이 없다. 팔이 답하는지(probe) 먼저 본다")
+            return 1
+        plan = settings_plan(before, wanted)
+        if not plan:
+            print("바꿀 것이 없다(이미 그 값)")
+            return 0
+        for key, old, new in plan:
+            print("  $%d  %g → %g" % (key, old, new))
+        if not args.yes:
+            print("--yes 없이 보여 주기만 했다")
+            return 0
+        for key, old, new in plan:
+            ctrl.drain()
+            ctrl.pop_messages()
+            ctrl.send(address, "$%d=%s" % (key, ("%g" % new)))
+            got, end = [], time.time() + 1.5
+            while time.time() < end and not got:
+                got = [x for x in ctrl._lines() if x]
+            print("  $%d=%g  답 %s" % (key, new, " / ".join(got) or "없음"))
+            time.sleep(0.2)
+        after = parse_settings(_read_settings(ctrl, address, args.wait))
+        bad = [(k, after.get(k)) for k, _, new in plan if after.get(k) is None or abs(after[k] - new) > 1e-6]
+        if bad:
+            print("다시 읽은 값이 다르다: %s" % ", ".join("$%d=%s" % kv for kv in bad))
+            return 1
+        print("다시 읽어 %d개 모두 맞다. 컨트롤러 전원을 껐다 켜고 원점 복귀한다" % len(plan))
+        return 0
+    finally:
+        ctrl.ser.close()
+
+
+def show_settings(args, cfg):
+    """한 팔의 설정($$)을 읽어 찍는다. 읽기만 한다($20 soft limit, $21 hard limit 등).
+    2026-12-15 arm1이 원점 복귀 끝에 [Reset to continue]로 잠겨, 잘 되는 arm2와 리밋 설정을 견주려고 둔다."""
+    arm = cfg["arms"].get(args.arm)
+    if arm is None:
+        print("config/arms.json에 %s가 없다" % args.arm, file=sys.stderr)
+        return 1
+    port = find_belt_port(arm.get("controller") or cfg["port"])
+    ctrl = Controller(open_serial(port, args.baud))
+    try:
+        ctrl.drain()
+        ctrl.pop_messages()
+        ctrl.send(arm.get("address"), "$$")
+        lines, end = [], time.time() + args.wait
+        while time.time() < end:
+            lines += [x for x in ctrl._lines() if x and x != "ok"]
+        print("%s 포트 %s, $$ 답 %d줄" % (args.arm, port, len(lines)))
+        for line in lines:
+            print("  " + line)
+        return 0 if lines else 1
+    finally:
+        ctrl.ser.close()
+
+
 def main():
     ap = argparse.ArgumentParser(description="WLKATA Mirobot 상태 확인")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -284,9 +450,31 @@ def main():
     p.add_argument("--last", type=int, default=4)
     p.add_argument("--timeout", type=float, default=0.5)
     sub.add_parser("status", help="arms.json의 팔마다 상태 한 줄")
+    h = sub.add_parser("home", help="한 팔 원점 복귀를 보내고 상태·경보 줄을 찍는다(셀은 닫고)")
+    h.add_argument("arm", help="팔 이름(arm1, arm2)")
+    h.add_argument("--mode", choices=sorted(HOME_CMDS), default="seq",
+                   help="seq: 축을 하나씩($HH, 기본), sim: 한꺼번에($H, 셀의 h와 같음)")
+    h.add_argument("--baud", type=int, default=EXBOX_BAUD)
+    h.add_argument("--timeout", type=float, default=90.0)
+    s = sub.add_parser("settings", help="한 팔의 설정($$)을 읽기만 한다")
+    s.add_argument("arm", help="팔 이름(arm1, arm2)")
+    s.add_argument("--baud", type=int, default=EXBOX_BAUD)
+    s.add_argument("--wait", type=float, default=2.0, help="답을 모으는 초")
+    w = sub.add_parser("set", help="한 팔의 설정을 바꾼다($번호=값 …). --yes 없이는 바뀔 것만 보인다")
+    w.add_argument("arm", help="팔 이름(arm1, arm2)")
+    w.add_argument("values", nargs="+", help="$110=6000 꼴")
+    w.add_argument("--yes", action="store_true", help="정말 쓴다")
+    w.add_argument("--baud", type=int, default=EXBOX_BAUD)
+    w.add_argument("--wait", type=float, default=3.0, help="$$ 답을 모으는 초")
     args = ap.parse_args()
     cfg = load_config()
     try:
+        if args.cmd == "set":
+            return write_settings(args, cfg)
+        if args.cmd == "home":
+            return home_arm(args, cfg)
+        if args.cmd == "settings":
+            return show_settings(args, cfg)
         return probe(args, cfg) if args.cmd == "probe" else show_status(args, cfg)
     except serial.SerialException as exc:
         hint = " (라인이나 다른 프로그램이 포트를 쓰고 있으면 끈다)" if any(w in str(exc).lower() for w in ("busy", "lock")) else ""

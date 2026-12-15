@@ -97,6 +97,33 @@ def load_poses():
         return json.load(f)
 
 
+def jog_z_refusal(cfg, arm, z_now, dz):
+    """조그로 Z를 dz만큼 옮길 때 막는 이유, 괜찮으면 None. 아래는 Z 하한(z_min_mm), 위는 위 조명 아래 상한
+    (travel_max_mm, 집기·g가 넘지 않는 높이)이다. 가르치며 r로 올리다 조명에 닿지 않게 한다(2026-12-15 arm1도 조명 높이)."""
+    z_min = mb.arm_setting(cfg, arm, "z_min_mm")
+    if z_min is not None and dz < 0 and z_now + dz < z_min:
+        return "Z가 하한 %.1f mm 아래로 간다. config/arms.json의 z_min_mm" % z_min
+    z_max = mb.arm_setting(cfg, arm, "travel_max_mm")
+    if z_max is not None and dz > 0 and z_now + dz > z_max:
+        return "Z가 위 조명 아래 상한 %.1f mm 위로 간다. config/arms.json의 travel_max_mm" % z_max
+    return None
+
+
+def resave_entry(old, new):
+    """자리를 (다시) 저장할 때 들어갈 칸과 알릴 말. 벨트 표시(belt, arm_cmd.py tag)는 자리가 그 벨트 위인 것이라
+    조금 고쳐 저장해도 남긴다(2026-12-15 poly_drop을 다시 저장하자 line2 표시가 지워져 순서 기록이 끊겼다).
+    카메라 기준(camera_ref)은 예전 자세와 짝이라 지우고 다시 적으라고 알린다."""
+    entry = dict(new)
+    notes = []
+    old = old or {}
+    if old.get("belt"):
+        entry["belt"] = old["belt"]
+        notes.append("벨트 표시 %s는 그대로 남겼다" % old["belt"])
+    if old.get("camera_ref"):
+        notes.append("카메라 기준(ref)은 예전 자세 것이라 지웠다. 부품을 세운 채 arm_cmd.py <팔> ref <자리>로 다시 적는다")
+    return entry, notes
+
+
 def save_poses(poses):
     POSES.parent.mkdir(parents=True, exist_ok=True)
     with open(POSES, "w", encoding="utf-8") as f:
@@ -201,9 +228,9 @@ class Teleop:
             return
         sx, sy, sz, sc = JOG[key]
         dz = sz * self.step
-        z_min = mb.arm_setting(self.cfg, self.arm.name, "z_min_mm")
-        if z_min is not None and dz < 0 and self.status["pose"]["z"] + dz < z_min:
-            self.term.say("Z가 하한 %.1f mm 아래로 간다. config/arms.json의 z_min_mm" % z_min)
+        why = jog_z_refusal(self.cfg, self.arm.name, self.status["pose"]["z"], dz)
+        if why:
+            self.term.say(why)
             return
         self.arm.jog(sx * self.step, sy * self.step, dz, sc * self.step, self.cfg["feed_mm_min"])
         axis = "XYZC"[[sx, sy, sz, sc].index(next(v for v in (sx, sy, sz, sc) if v))]
@@ -311,12 +338,15 @@ class Teleop:
                 return
         # 옆 칸도 같은 파일에 쓴다. 쓰기 직전에 다시 읽고 이 팔의 이 자리만 고쳐 옆 칸 것을 지우지 않는다.
         poses = load_poses()
-        poses.setdefault(self.arm.name, {})[name] = {
+        mine = poses.setdefault(self.arm.name, {})
+        mine[name], notes = resave_entry(mine.get(name), {
             "pose": self.status["pose"], "joints": self.status["joints"], "d": self.status["d"],
-            "time": datetime.now().astimezone().isoformat(timespec="seconds")}
+            "time": datetime.now().astimezone().isoformat(timespec="seconds")})
         save_poses(poses)
         p = self.status["pose"]
         self.term.say("저장 %s/%s  X %.2f Y %.2f Z %.2f C %.2f" % (self.arm.name, name, p["x"], p["y"], p["z"], p["c"]))
+        for note in notes:
+            self.term.say("  " + note)
 
     def list_poses(self):
         mine = load_poses().get(self.arm.name, {})
@@ -364,6 +394,11 @@ class Teleop:
             self.term.say("팔이 답하지 않는다")
             return
         z = round(self.status["pose"]["z"], 1)
+        z_max = mb.arm_setting(self.cfg, self.arm.name, "travel_max_mm")
+        if z_max is not None and z > z_max:
+            self.term.say("Z %.1f mm는 위 조명 아래 상한 %.1f mm보다 높아 안전 높이로 쓰지 않는다. "
+                          "그 아래로 내려 t를 누른다(config/arms.json의 travel_max_mm)" % (z, z_max))
+            return
         fresh = copy.deepcopy(mb.load_config())
         fresh.setdefault("arms", {}).setdefault(self.arm.name, {})["safe_z_mm"] = z
         mb.save_config(fresh)

@@ -6,9 +6,10 @@
       "controller": "ctrl1",
       "address": null,
       "label": "1번 팔 (ctrl1). 포트는 config/devices.json",
-      "safe_z_mm": null,
-      "z_min_mm": null,
-      "pick_z_mm": null
+      "safe_z_mm": 120.4,
+      "z_min_mm": 63.4,
+      "pick_z_mm": null,
+      "travel_max_mm": 190.4
     },
     "arm2": {
       "controller": "ctrl2",
@@ -17,13 +18,13 @@
       "safe_z_mm": 74.9,
       "z_min_mm": 43.0,
       "pick_z_mm": null,
-      "carry_mm": 20.0,
+      "carry_mm": 33.8,
       "belt_dir_arm": [
         -1.0,
         0.0
       ],
       "camera_mirror": true,
-      "travel_max_mm": 106.0
+      "travel_max_mm": 120.0
     }
   },
   "feed_mm_min": 2000,

@@ -10,7 +10,8 @@ import numpy as np
 import light_calib as lc
 
 ROOT = Path(__file__).resolve().parent.parent
-NEW_M1 = ROOT / "dataset" / "frames" / "M1"
+# 12-14 새 조명·옛 cam1 보드 M1 두 바퀴. 2026-12-15 새 보드 사진을 찍으며 dataset/frames에서 이리로 옮겼다
+NEW_M1 = Path("/home/lee/giro-data/frames-cam1-337A32693233/M1")
 OLD_M1 = Path("/home/lee/backups/giro-dataset-discarded-20261214-1812/frames/M1")
 SNAP_1210 = ROOT / "captures" / "snap-20261210-133204-empty-newroi.png"
 SNAP_1214 = ROOT / "captures" / "snap-20261214-185048-cam1-new.png"

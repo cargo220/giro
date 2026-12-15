@@ -1,15 +1,16 @@
 # 두 번째 라인(line2)의 line_controller_node.py 파라미터. config/devices.json의 lines.line2가 이 파일을 쓴다.
-# axis·px_per_mm·center는 아직 재지 않았다. 카메라2와 벨트2를 놓은 뒤 python3 calibrate_belt.py --line line2로 잰다.
+# axis·px_per_mm·center는 2026-12-15 python3 calibrate_belt.py --line line2 --center로 쟀다. 그 전에는 재지 않은 +1.0 px/mm이라
+#   부호가 반대여서, 들어오는 부품을 세울 자리를 지나친 것으로 보고 벨트를 거꾸로 121 mm 돌렸다.
 # 2026-12-10까지 이 파일은 셀에 들어가지 않았다(이름공간 /line2라 --params-file 키가 안 맞음, launch/line_parts.py).
 # 그동안 노드 기본값(축 x, 1.0 px/mm, 중앙 189·134, 카메라 쪽 D-)으로 돌았으니, 고치면서 그 값을 그대로 적었다.
 # 공급 방향만 Lee 요청으로 뒤집었다(camera_direction −1 → 1).
 line_controller:
   ros__parameters:
-    axis: "x"                 # 벨트 방향이 화면의 어느 축인지(재지 않음, 그동안 돌던 기본값)
-    px_per_mm: 1.0          # D 1 mm에 그 축이 움직이는 px, 부호 포함(재지 않음, 그동안 돌던 기본값)
+    axis: "x"                 # 벨트 방향이 화면의 어느 축인지(2026-12-15 잼)
+    px_per_mm: -1.3667          # D 1 mm에 그 축이 움직이는 px, 부호 포함(2026-12-15 잼. 공급 D+면 부품은 x가 작아지는 쪽으로 간다)
     camera_direction: 1     # 자동(a)으로 공급할 때 벨트를 돌리는 D 부호. 2026-12-10 Lee 요청으로 −1에서 뒤집었다
-    center_x: 189.0         # camera-ros.py SEARCH_ROI 가운데
-    center_y: 134.0
+    center_x: 220.0         # 세울 자리: cam2 찾는 영역(config/camera.json 125, 72, 190, 100) 가운데. arm1이 집기 좋은 자리면 바꾼다
+    center_y: 122.0
     feed_speed: 30          # 공급 속도 0~100. 30이면 12 mm/s
     approach_px: 40.0       # 덩어리 중심이 중앙에서 이만큼 앞에 오면 세우고 정렬한다
     tolerance_px: 5.0       # 정렬 허용 오차
