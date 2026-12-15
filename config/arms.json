@@ -7,7 +7,7 @@
       "address": null,
       "label": "1번 팔 (ctrl1). 포트는 config/devices.json",
       "safe_z_mm": 120.4,
-      "z_min_mm": 63.4,
+      "z_min_mm": 10,
       "pick_z_mm": null,
       "travel_max_mm": 190.4
     },
