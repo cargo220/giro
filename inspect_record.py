@@ -13,7 +13,15 @@
 #   {"file", "time", "d"(벨트 위치 mm), "angle_deg"(롤러에 올린 뒤 처음 찍은 장에서 돈 각도, 0~360), "range_mm"}
 # 각도 = (d − 첫 장의 d) ÷ rev_mm × 360. 뒤로 돌면 각도가 줄어든다(같은 각도를 다시 찍은 장도 남는다).
 # 사진은 카메라 노드(block_bridge_node.py)가 보내는 화면(camera/image_raw) 그대로라 해상도가 그 화면과 같다.
-# 판정(정상·불량)은 이 사진으로 따로 한다(카메라 작업 쪽 설계 docs/superpowers/specs/2026-12-10-part-vision-design.md).
+# 판정(정상·불량)은 이 사진으로 한다(cylinder_judge.py, arm_cmd.py sort loop가 검사가 끝나면 부른다).
+#
+# 사진 상태: 찍은 장의 각도로 원기둥 둘레를 얼마나 봤는지 센다. 1초마다와 한 장 찍을 때마다 line/inspect_photos(JSON)로
+#   {"run"(라인의 검사 번호), "dir"(폴더), "frames", "max_gap_deg"(둘레에서 가장 크게 빈 각도), "complete", "open"}
+# 을 낸다. complete는 MIN_FRAMES장 넘게 찍었고 빈 각도가 max_gap_deg 이하일 때다. 라인(photo_check)은 벨트 거리만이 아니라
+# 이 complete까지 봐야 한 바퀴를 다 봤다고 한다. 벨트 거리만 세면 카메라가 1초 멈춘 동안(약 38°) 사진 없이 지나간 각도도
+# 본 것으로 쳤다(2026-12-15 Fable 검토). 팔이 가려 안 찍은 장도 빈 각도로 남는다.
+# 라인이 검사 번호(run)를 바꾸면(다음 원기둥, 판정이 모름이라 한 바퀴 더) 새 폴더에 찍는다. 검사가 끝나도 마지막 폴더의
+# 상태는 다음 검사가 시작될 때까지 계속 낸다(sort loop가 그 폴더를 판정한다).
 
 import argparse
 import json
@@ -23,18 +31,32 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 OUT = ROOT / "dataset" / "inspect"
+MIN_FRAMES = 8          # cylinder_judge.MIN_FRAMES와 같다
+MAX_GAP_DEG = 20.0      # cylinder_judge.MAX_GAP_DEG와 같다
+
+
+def max_gap(angles):
+    """각도(0~360)들을 둘레에 늘어놓았을 때 가장 크게 빈 각도. 두 장 아래면 360."""
+    if len(angles) < 2:
+        return 360.0
+    a = sorted(float(x) % 360.0 for x in angles)
+    return max([a[i + 1] - a[i] for i in range(len(a) - 1)] + [a[0] + 360.0 - a[-1]])
 
 
 class InspectRecorder:
     """한 장마다 찍을지 정하고, 원기둥(검사 한 번)마다 폴더를 나눈다. 파일 쓰기는 save(path, image)로 넘겨받는다."""
 
-    def __init__(self, out_dir, save, rev_mm=113.1, step_mm=2.0, clock=time.time):
+    def __init__(self, out_dir, save, rev_mm=113.1, step_mm=2.0, max_gap_deg=MAX_GAP_DEG, clock=time.time):
         self.out_dir = Path(out_dir)
         self.save = save
         self.rev_mm = rev_mm
         self.step_mm = step_mm
+        self.max_gap_deg = max_gap_deg
         self.clock = clock
         self.run_dir = None
+        self.run = None                 # 라인의 검사 번호(line/inspect의 run)
+        self.last_dir = None            # 마지막으로 찍은 폴더(검사가 끝나도 남긴다)
+        self.angles = []
         self.d0 = None
         self.last_d = None
         self.count = 0
@@ -45,11 +67,20 @@ class InspectRecorder:
         if not active:
             self.run_dir = None         # 검사가 끝나거나 롤러가 비면 다음 원기둥은 새 폴더
             return None
+        run = insp.get("run")
+        if self.run_dir is not None and run != self.run:
+            self.run_dir = None         # 라인이 검사를 새로 시작했다(다음 원기둥, 한 바퀴 더)
         if arm_busy or d is None or image is None:
             return None
         if self.run_dir is None:
-            self.run_dir = self.out_dir / time.strftime("%Y%m%d-%H%M%S", time.localtime(self.clock()))
-            self.run_dir.mkdir(parents=True, exist_ok=True)
+            stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(self.clock()))
+            self.run_dir = self.out_dir / stamp
+            k = 1
+            while self.run_dir.exists():                    # 같은 초에 다시 시작해도 폴더를 섞지 않는다
+                k += 1
+                self.run_dir = self.out_dir / ("%s-%d" % (stamp, k))
+            self.run_dir.mkdir(parents=True)
+            self.run, self.last_dir, self.angles = run, self.run_dir, []
             self.d0, self.last_d, self.count = d, None, 0
         if self.last_d is not None and abs(d - self.last_d) < self.step_mm:
             return None
@@ -62,7 +93,16 @@ class InspectRecorder:
         with open(self.run_dir / "meta.jsonl", "a", encoding="utf-8") as f:
             f.write(json.dumps(meta, ensure_ascii=False) + "\n")
         self.last_d = d
+        self.angles.append(meta["angle_deg"])
         return meta
+
+    def status(self):
+        """line/inspect_photos로 낼 마지막 폴더의 사진 상태. 아직 찍은 적이 없으면 run·dir이 None."""
+        gap = max_gap(self.angles)
+        return {"run": self.run, "dir": None if self.last_dir is None else str(self.last_dir),
+                "frames": len(self.angles), "max_gap_deg": round(gap, 1),
+                "complete": len(self.angles) >= MIN_FRAMES and gap <= self.max_gap_deg,
+                "open": self.run_dir is not None}
 
 
 def main(argv=None):
@@ -70,6 +110,8 @@ def main(argv=None):
     ap.add_argument("--line", default="line1", help="라인 이름(config/devices.json)")
     ap.add_argument("--step-mm", type=float, default=2.0, help="벨트가 이만큼 움직일 때마다 한 장(2 mm ≈ 6.4°)")
     ap.add_argument("--rev-mm", type=float, default=113.1, help="원기둥 한 바퀴에 드는 벨트 거리")
+    ap.add_argument("--max-gap-deg", type=float, default=MAX_GAP_DEG,
+                    help="둘레에서 이보다 크게 빈 각도가 없어야 다 찍은 것(complete)")
     ap.add_argument("--out", default=str(OUT), help="저장 폴더")
     args = ap.parse_args(argv)
 
@@ -87,10 +129,14 @@ def main(argv=None):
     def save(path, img):
         cv2.imwrite(str(path), cv2.cvtColor(img, cv2.COLOR_RGB2BGR))
 
-    rec = InspectRecorder(args.out, save, rev_mm=args.rev_mm, step_mm=args.step_mm)
+    rec = InspectRecorder(args.out, save, rev_mm=args.rev_mm, step_mm=args.step_mm, max_gap_deg=args.max_gap_deg)
     latest = {"d": None, "insp": None, "busy": False}
     rclpy.init()
     node = Node("inspect_record")
+    photos_pub = node.create_publisher(String, topic("line/inspect_photos"), 10)
+
+    def publish_status():
+        photos_pub.publish(String(data=json.dumps(rec.status(), ensure_ascii=False)))
 
     def on_image(msg):
         if msg.encoding != "rgb8":
@@ -99,8 +145,10 @@ def main(argv=None):
         meta = rec.on_frame(img, latest["d"], latest["insp"], latest["busy"])
         if meta:
             print("%s  d %.1f mm  %.0f°" % (meta["file"], meta["d"], meta["angle_deg"]), flush=True)
+            publish_status()
 
     node.create_subscription(Image, topic("camera/image_raw"), on_image, 1)
+    node.create_timer(1.0, publish_status)
     node.create_subscription(Float32, topic("conveyor/position"), lambda m: latest.__setitem__("d", m.data), 10)
     node.create_subscription(String, topic("line/inspect"), lambda m: latest.__setitem__("insp", json.loads(m.data)), 10)
     node.create_subscription(Bool, topic("line/arm_busy"), lambda m: latest.__setitem__("busy", m.data), 10)

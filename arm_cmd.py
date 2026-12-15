@@ -414,10 +414,10 @@ def cmd_sort(args, cfg):
     import arm_teleop
     import parts_table
     import part_shapes
-    if args.words == ["sort", "loop"]:
+    if args.words in (["sort", "loop"], ["sort", "loop", "nojudge"]):
         return cmd_sort_loop(args, cfg)
     if len(args.words) != 1:
-        print("쓰는 법: arm_cmd.py <팔> sort [loop]")
+        print("쓰는 법: arm_cmd.py <팔> sort [loop [nojudge]]")
         return 1
     got, many = read_shapes(args, cfg, 10, timeout=5.0)
     if got is None:
@@ -454,11 +454,21 @@ def cmd_sort(args, cfg):
 #   - 패널: 그 종류의 집는 자세로 집어 놓을 자리(벨트 2의 poly_drop)에 놓는다. 셀이 성공한 작업을 벨트 2 순서 기록에 적는다.
 #   - 원기둥: 롤러가 비었으면 롤러에 올리고 팔을 치울 자리(PARK_SPOT)로 비킨다. 라인이 한 바퀴 다 돌 때까지 벨트를 돌린다.
 #     롤러가 찼고 검사가 남았으면 line/reverse를 보내 라인이 벨트를 뒤로 돌려 검사를 마치게 한다.
-#     검사가 끝났으면 롤러 원기둥을 바구니(CYL_BASKET)로 옮긴 뒤 기다리던 원기둥을 올린다.
-#   - 부품이 서 있지 않을 때도, 롤러 검사가 끝났으면 롤러 원기둥을 바구니로 옮긴다.
+#     검사가 끝났으면 그 사진 폴더(line/inspect_photos)를 판정(cylinder_judge.Judge)해서 놓을 자리를 정한다.
+#       정상 → 바구니(CYL_BASKET), 불량 → 불량 자리(CYL_NG).
+#       모름 가운데 한 바퀴 더 보면 정할 수 있는 것(빈 각도, 장 수 모자람, 한 장만 넘음, 이 검사의 사진이 없음, 판정 오류)은
+#       line/reinspect로 한 바퀴 더 본다(RELOOK_MAX번). 다시 봐도 모름이거나 다시 봐도 같은 모름(화면 상태 bad, 기준값 없음)이면
+#       불량 자리에 둔다(사람이 다시 본다). 한 번도 제대로 보지 않은 원기둥을 정상 바구니로 보내지 않는다(12-15 검증).
+#       판정을 아예 쓸 수 없을 때(모델 없음, nojudge, 사진 도구가 없음)만 예전처럼 바구니로 옮기고 알린다.
+#     그 자리로 롤러 원기둥을 옮긴 뒤 기다리던 원기둥을 올린다.
+#   - 부품이 서 있지 않을 때도, 롤러 검사가 끝났으면 롤러 원기둥을 판정해 옮긴다.
 #   - 종류를 모르면 집지 않고 알린 뒤 그 부품이 치워지기를 기다린다. 작업이 실패하면 멈춘다(사람이 본다).
+#   python3 arm_cmd.py arm2 sort loop nojudge     # 판정하지 않고 검사를 마친 원기둥을 모두 바구니로(예전 방식)
 PARK_SPOT = "park"              # 롤러에 올린 뒤 팔을 치울 자리(카메라가 롤러를 보게)
-CYL_BASKET = "basket_cyl"       # 검사를 마친 원기둥을 넣을 바구니 자리
+CYL_BASKET = "basket_cyl"       # 정상 원기둥을 넣을 바구니 자리
+CYL_NG = "basket_ng"            # 불량(다시 봐도 모름 포함) 원기둥을 놓을 자리
+RELOOK_MAX = 1                  # 판정이 모름이면 한 바퀴 더 보는 횟수
+VERDICT_WORD = {"ok": "정상", "ng": "불량", "unknown": "모름", None: "판정 없음"}
 
 
 def part_item(kind, entry):
@@ -476,10 +486,11 @@ def hold_count(state_text):
         return None
 
 
-def sort_action(kind, entry, occupied, insp, poses):
+def sort_action(kind, entry, occupied, insp, poses, dest=CYL_BASKET):
     """구별한 부품 하나를 어떻게 할지. (할 일, 집는 자리, 놓는 자리, 말).
     할 일: "pick"(집어서 놓기), "roller"(롤러에 올리고 팔 치우기), "reverse"(라인이 뒤로 돌려 검사를 마치게),
-    "empty"(롤러 원기둥을 바구니로 먼저), "wait"(사람을 기다림)."""
+    "empty"(롤러 원기둥을 dest로 먼저), "wait"(사람·판정을 기다림).
+    dest는 검사를 마친 롤러 원기둥을 놓을 자리(판정 결과). None이면 아직 정하지 못했다(한 바퀴 더 보는 중)."""
     import cell_state
     for spot in (entry["pick"], entry["place"]):
         if spot not in poses:
@@ -495,17 +506,19 @@ def sort_action(kind, entry, occupied, insp, poses):
     if not insp.get("done"):
         return "reverse", None, None, ("롤러 검사가 남아(%.0f/%.0f mm) 벨트를 뒤로 돌려 마친다. 원기둥은 다시 온다"
                                        % (insp.get("range_mm", 0.0), insp.get("need_mm", 0.0)))
-    if CYL_BASKET in poses:
-        return "empty", cell_state.ROLLER_SPOT, CYL_BASKET, "검사를 마친 롤러 원기둥을 바구니로 먼저 옮긴다"
-    return "wait", None, None, ("롤러가 찼고 바구니 자리(%s)가 없다. 롤러 원기둥을 손으로 치우고"
-                                " arm_cmd.py <팔> roller empty로 고친다" % CYL_BASKET)
+    if dest is None:
+        return "wait", None, None, "롤러 원기둥을 한 바퀴 더 보는 중이다"
+    if dest in poses:
+        return "empty", cell_state.ROLLER_SPOT, dest, "검사를 마친 롤러 원기둥을 %s로 먼저 옮긴다" % dest
+    return "wait", None, None, ("롤러가 찼고 놓을 자리(%s)가 없다. 가르치거나, 롤러 원기둥을 손으로 치우고"
+                                " arm_cmd.py <팔> roller empty로 고친다" % dest)
 
 
-def idle_action(occupied, insp, poses):
-    """부품이 서 있지 않을 때 할 일. 롤러 검사가 끝났으면 롤러 원기둥을 바구니로 옮긴다. 할 일이 없으면 None."""
+def idle_action(occupied, insp, poses, dest=CYL_BASKET):
+    """부품이 서 있지 않을 때 할 일. 롤러 검사가 끝났으면 롤러 원기둥을 dest로 옮긴다. 할 일이 없으면 None."""
     import cell_state
-    if occupied and insp and insp.get("active") and insp.get("done") and CYL_BASKET in poses:
-        return "empty", cell_state.ROLLER_SPOT, CYL_BASKET
+    if occupied and insp and insp.get("active") and insp.get("done") and dest and dest in poses:
+        return "empty", cell_state.ROLLER_SPOT, dest
     return None
 
 
@@ -513,13 +526,77 @@ class SortLoop:
     """sort loop 한 바퀴씩(step). ROS·팔·파일은 넘겨받은 함수로만 만져 시험에서 바꿔 끼운다."""
 
     def __init__(self, read_state, read_inspect, collect, classify, run_job, move, publish_reverse,
-                 load_poses, roller_occupied, arm_state, say=print, sleep=time.sleep, clock=time.monotonic):
+                 load_poses, roller_occupied, arm_state, say=print, sleep=time.sleep, clock=time.monotonic,
+                 judge=None, read_photos=None, publish_reinspect=None):
         self.read_state, self.read_inspect, self.collect, self.classify = read_state, read_inspect, collect, classify
         self.run_job, self.move, self.publish_reverse = run_job, move, publish_reverse
         self.load_poses, self.roller_occupied, self.arm_state = load_poses, roller_occupied, arm_state
         self.say, self.sleep, self.clock = say, sleep, clock
+        # 판정: judge(폴더, 종류) → cylinder_judge 결과 사전(실패하면 None). None이면 판정하지 않고 바구니로(예전 방식)
+        self.judge, self.read_photos, self.publish_reinspect = judge, read_photos, publish_reinspect
         self.skip_hold = None       # 이 hold 글이 바뀔 때까지 다시 보지 않는다(모름·사람 기다림)
         self.done_jobs = 0
+        self.verdict = None         # 롤러 원기둥 판정 {"run", "result", "dest"}
+        self.relooks = 0            # 롤러 원기둥을 다시 본 횟수
+        self.roller_entry = None    # 롤러에 올린 원기둥 종류의 표 줄(judge_type)
+        self.counts = {"ok": 0, "ng": 0, "unknown": 0, None: 0}
+
+    def roller_dest(self, occupied, insp, poses):
+        """검사를 마친 롤러 원기둥을 놓을 자리. 검사 중이거나 한 바퀴 더 보는 중이면 None."""
+        if not occupied:
+            self.verdict, self.relooks = None, 0
+            return None
+        if not (insp and insp.get("active") and insp.get("done")):
+            return None
+        run = insp.get("run")
+        if self.verdict is None or self.verdict["run"] != run:
+            self.verdict = self.decide(run, poses)
+        return self.verdict["dest"]
+
+    def decide(self, run, poses):
+        """검사를 마친 원기둥 사진을 판정해 놓을 자리를 정한다. 모름이면 한 바퀴 더 보게 하고 dest None."""
+        if self.judge is None:
+            return {"run": run, "result": None, "dest": CYL_BASKET}
+        ph = self.read_photos() if self.read_photos else None
+        # 첫 판정이 모름이라 다시 보는 중에 사진 도구가 끊겼다. 제대로 보지 않은 원기둥을 바구니로 보내지 않는다
+        lost = ph is None and self.relooks > 0
+        if ph is None and not lost:
+            # 사진 도구가 없다(셀을 inspect:=true로 안 띄움). 라인도 벨트 거리로만 검사를 끝냈다. 예전처럼 바구니로
+            self.say("주의: 검사 사진 도구(inspect_record.py)의 소식이 없어 판정 없이 %s로 옮긴다. 셀을 inspect:=true로"
+                     " 띄웠는지 본다" % CYL_BASKET)
+            self.counts[None] += 1
+            return {"run": run, "result": None, "dest": CYL_BASKET}
+        folder = None if lost else (ph.get("dir") if ph.get("run") == run else None)
+        if lost:
+            res = {"result": "unknown", "relook": False, "why": "다시 보는 중에 사진 도구(inspect_record.py) 소식이 끊겼다"}
+        elif not folder:
+            res = {"result": "unknown", "relook": True,
+                   "why": "사진 도구는 있는데 이 검사(%s)의 사진이 한 장도 없다(카메라 화면이 안 옴)" % run}
+        else:
+            res = self.judge(folder, (self.roller_entry or {}).get("judge_type"))
+            if not res:
+                res = {"result": "unknown", "relook": True, "why": "판정하다 오류가 났다(위 줄)"}
+        result = res.get("result")
+        self.say("원기둥 판정: %s (점수 %s / 기준 %s, %s, %s장, 빈 각도 %s°)%s  %s" % (
+            VERDICT_WORD.get(result, result), res.get("score"), res.get("threshold"), res.get("type"),
+            res.get("frames"), res.get("max_gap_deg"), " — " + res["why"] if res.get("why") else "", folder or "-"))
+        if result == "unknown":
+            if res.get("relook") and self.relooks < RELOOK_MAX and self.publish_reinspect:
+                self.relooks += 1
+                self.say("판정이 모름이라 롤러 원기둥을 한 바퀴 더 본다(%d/%d)" % (self.relooks, RELOOK_MAX))
+                self.publish_reinspect()
+                return {"run": run, "result": result, "dest": None}
+            if lost:
+                self.say("사진 도구가 끊겨 다시 보지 못했다. %s로 둔다(셀을 inspect:=true로 다시 띄운다)" % CYL_NG)
+            elif not res.get("relook"):
+                self.say("다시 돌려도 같은 모름이라 바로 %s로 둔다. 화면 상태 bad면 모델이 지금 카메라·조명과 맞지 않는다:"
+                         " 새 사진으로 다시 학습하거나 sort loop nojudge로 돌린다" % CYL_NG)
+        dest = CYL_BASKET if result == "ok" else CYL_NG
+        self.counts[result if result in self.counts else "unknown"] += 1
+        if dest not in poses:
+            self.say("주의: %s 원기둥을 놓을 자리(%s)가 저장돼 있지 않다. 가르치면 옮긴다(그때까지 롤러에 둔다)"
+                     % (VERDICT_WORD.get(result, result), dest))
+        return {"run": run, "result": result, "dest": dest}
 
     def wait_leave_hold(self, timeout=15.0):
         """방금 집어 간 부품을 다시 보지 않게, 라인이 그 hold에서 나올 때까지 기다린다."""
@@ -544,15 +621,13 @@ class SortLoop:
         poses = self.load_poses()
         occupied = self.roller_occupied()
         insp = self.read_inspect()
+        dest = self.roller_dest(occupied, insp, poses)
         if not n:
             self.skip_hold = None
-            act = idle_action(occupied, insp, poses)
+            act = idle_action(occupied, insp, poses, dest)
             if act:
-                self.say("롤러 원기둥 검사를 마쳤다. 바구니(%s)로 옮긴다" % act[2])
-                if self.run_job(act[1], act[2], {"kind": "cylinder"}) != 0:
-                    self.say("롤러 원기둥을 바구니로 옮기지 못해 멈춘다")
+                if not self.empty_roller(act[2]):
                     return False
-                self.done_jobs += 1
             else:
                 self.sleep(0.2)
             return True
@@ -564,7 +639,7 @@ class SortLoop:
             self.say("집지 않는다: %s. 부품을 치우면 다음으로 간다" % why)
             self.skip_hold = text
             return True
-        act, pick, place, note = sort_action(kind, entry, occupied, insp, poses)
+        act, pick, place, note = sort_action(kind, entry, occupied, insp, poses, dest)
         if note:
             self.say(note)
         if act == "wait":
@@ -575,10 +650,8 @@ class SortLoop:
             self.wait_leave_hold(timeout=5.0)
             return True
         if act == "empty":
-            if self.run_job(pick, place, {"kind": "cylinder"}) != 0:
-                self.say("롤러 원기둥을 바구니로 옮기지 못해 멈춘다")
+            if not self.empty_roller(place):
                 return False
-            self.done_jobs += 1
             return True                 # 다음 step에서 기다리던 원기둥을 롤러에 올린다
         self.say("%s → %s에서 집어 %s에 놓는다" % (kind, pick, place))
         if self.run_job(pick, place, part_item(kind, entry)) != 0:
@@ -586,6 +659,7 @@ class SortLoop:
             return False
         self.done_jobs += 1
         if act == "roller":
+            self.roller_entry = entry
             if PARK_SPOT in poses:
                 if self.move(PARK_SPOT) != 0:
                     self.say("팔을 %s로 치우지 못해 멈춘다" % PARK_SPOT)
@@ -594,6 +668,24 @@ class SortLoop:
                 self.say("주의: 팔을 치울 자리(%s)가 없어 팔이 롤러 위에 남는다. 검사 사진이 가려진다" % PARK_SPOT)
         self.wait_leave_hold()
         return True
+
+
+    def empty_roller(self, dest):
+        """검사를 마친 롤러 원기둥을 판정에 따라 dest로 옮긴다. 실패하면 False."""
+        import cell_state
+        result = (self.verdict or {}).get("result")
+        self.say("롤러 원기둥(%s)을 %s로 옮긴다" % (VERDICT_WORD.get(result, result), dest))
+        if self.run_job(cell_state.ROLLER_SPOT, dest, {"kind": "cylinder", "verdict": result}) != 0:
+            self.say("롤러 원기둥을 %s로 옮기지 못해 멈춘다" % dest)
+            return False
+        self.done_jobs += 1
+        self.verdict, self.relooks, self.roller_entry = None, 0, None
+        return True
+
+    def summary(self):
+        c = self.counts
+        return "옮긴 작업 %d개, 원기둥 판정 정상 %d·불량 %d·모름 %d·판정 없음 %d" % (
+            self.done_jobs, c["ok"], c["ng"], c["unknown"], c[None])
 
 
 def cmd_sort_loop(args, cfg):
@@ -631,7 +723,42 @@ def cmd_sort_loop(args, cfg):
         link.node.create_subscription(String, topic("line/inspect"),
                                       lambda m: latest.__setitem__("inspect", _json.loads(m.data)), 10)
         reverse_pub = link.node.create_publisher(Bool, topic("line/reverse"), 10)
+        latest["photos"], latest["photos_at"] = None, 0.0
+        lcfg = line_params(line_name)
+        photo_fresh = float(lcfg.get("photo_fresh_sec", 3.0))
+
+        def on_photos(m):
+            latest["photos"], latest["photos_at"] = _json.loads(m.data), time.monotonic()
+
+        def read_photos():
+            """사진 도구의 마지막 상태. photo_fresh_sec 넘게 소식이 없으면 None(사진 도구가 없다)."""
+            if latest["photos"] is None or time.monotonic() - latest["photos_at"] > photo_fresh:
+                return None
+            return latest["photos"]
+        link.node.create_subscription(String, topic("line/inspect_photos"), on_photos, 10)
+        reinspect_pub = link.node.create_publisher(Bool, topic("line/reinspect"), 10)
         reader = ShapeReader(link, ns)
+        judge = None
+        if args.words[-1] == "nojudge":
+            print("원기둥 판정: 하지 않는다(nojudge). 검사를 마친 원기둥은 모두 %s로" % CYL_BASKET)
+        else:
+            try:
+                import cylinder_judge
+                judger = cylinder_judge.Judge(
+                    max_gap=float(lcfg.get("photo_max_gap_deg", cylinder_judge.MAX_GAP_DEG)),
+                    rev_mm=lcfg.get("rev_mm"))                     # 라인과 같은 한 바퀴 거리
+                model_path, made = judger.load()
+                print("원기둥 판정: %s (만든 때 %s). 정상 → %s, 불량 → %s, 모름 → 한 바퀴 더"
+                      % (model_path, made, CYL_BASKET, CYL_NG))
+
+                def judge(folder, type_=None):
+                    try:
+                        return judger.judge_dir(folder, type_)
+                    except (Exception, SystemExit) as e:          # 사진 폴더가 비었거나 판정이 깨져도 loop는 잇는다
+                        print("원기둥 판정이 실패했다(%s): %s" % (folder, e))
+                        return None
+            except (Exception, SystemExit) as e:
+                print("주의: 원기둥 판정을 쓸 수 없다(%s). 검사를 마친 원기둥은 모두 %s로 옮긴다" % (e, CYL_BASKET))
 
         def collect():
             reader.q.clear()
@@ -665,7 +792,8 @@ def cmd_sort_loop(args, cfg):
         print("부품 표: " + ", ".join("%s(%s)" % (k, e.get("look") or e.get("color") or "-")
                                     for k, e in sorted(table["parts"].items())))
         print(cell_state.describe(cell_state.load()))
-        for spot, why in ((PARK_SPOT, "롤러에 올린 뒤 팔을 치울 자리"), (CYL_BASKET, "검사를 마친 원기둥을 넣을 바구니")):
+        for spot, why in ((PARK_SPOT, "롤러에 올린 뒤 팔을 치울 자리"), (CYL_BASKET, "정상 원기둥을 넣을 바구니"),
+                          (CYL_NG, "불량(다시 봐도 모름) 원기둥을 놓을 자리")):
             print("%s %s: %s" % ("있음" if spot in poses else "없음", spot, why))
         print("라인(%s)을 자동(a)으로 켜 두면, 부품이 설 때마다 구별해서 옮긴다. Ctrl+C로 끝낸다" % line_name)
         if input("시작할까? y를 누르면 그다음부터는 묻지 않고 팔이 움직인다 [y/N] ").strip().lower() != "y":
@@ -674,14 +802,16 @@ def cmd_sort_loop(args, cfg):
         loop = SortLoop(lambda: latest["state"], lambda: latest["inspect"], collect, classify, run_job, move,
                         lambda: reverse_pub.publish(Bool(data=True)),
                         lambda: arm_teleop.load_poses().get(args.arm, {}),
-                        lambda: cell_state.load()["roller_occupied"], arm_state)
+                        lambda: cell_state.load()["roller_occupied"], arm_state,
+                        judge=judge, read_photos=read_photos,
+                        publish_reinspect=lambda: reinspect_pub.publish(Bool(data=True)))
         try:
             while loop.step():
                 pass
         except KeyboardInterrupt:
-            print("\nsort loop를 끝낸다(옮긴 작업 %d개)" % loop.done_jobs)
+            print("\nsort loop를 끝낸다(%s)" % loop.summary())
             return 0
-        print("sort loop가 멈췄다(옮긴 작업 %d개)" % loop.done_jobs)
+        print("sort loop가 멈췄다(%s)" % loop.summary())
         return 1
     finally:
         link.close()

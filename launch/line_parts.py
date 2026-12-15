@@ -82,6 +82,8 @@ def describe(line_name, opts, devices_cfg=None, arms_cfg=None):
         extra = ["--line", line_name]
         if "rev_mm" in settings:
             extra += ["--rev-mm", settings["rev_mm"]]
+        if "photo_max_gap_deg" in settings:
+            extra += ["--max-gap-deg", settings["photo_max_gap_deg"]]
         nodes.append({"name": "inspect_record_" + line_name, "script": "inspect_record.py", "namespace": ns,
                       "params": [], "extra": extra, "ros": False})
     return nodes

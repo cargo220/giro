@@ -343,6 +343,63 @@ class RollerInspectTest(unittest.TestCase):
         n.step_reverse(2.0)                              # 한도를 넘으면 검사 중이어도 멈추고 공급
         self.assertEqual(n.state, "feed")
 
+    def photos(self, run, complete, gap=6.4, at=10.0):
+        n = self.node
+        n.photos = {"run": run, "dir": "/tmp/x", "frames": 40, "max_gap_deg": gap, "complete": complete, "open": True}
+        n.photos_at = at
+
+    def test_photo_check_waits_for_full_photos(self):
+        n = self.node
+        n.photo_check = True
+        self.roller(True, 1.0)
+        run = n.insp["run"]
+        self.photos(run, False, gap=38.0)                # 카메라가 멈춰 사진에 38° 빈 곳
+        n.belt_d = 124.0
+        n.track_inspection(10.0)
+        self.assertTrue(n.inspecting())                  # 벨트 거리는 채웠지만 더 돈다
+        self.assertTrue(n.insp["photo_wait"])
+        self.photos(run, True)
+        n.belt_d = 140.0
+        n.track_inspection(10.5)
+        self.assertFalse(n.inspecting())
+
+    def test_photo_check_other_run_and_limit(self):
+        n = self.node
+        n.photo_check = True
+        self.roller(True, 1.0)
+        self.photos(n.insp["run"] - 1, True)             # 앞 원기둥의 사진은 이 검사에 쓰지 않는다
+        n.belt_d = 124.0
+        n.track_inspection(10.0)
+        self.assertTrue(n.inspecting())
+        n.belt_d = 124.0 + 113.1                         # 한 바퀴 더 돌아도 못 채우면 끝내고 판정에 맡긴다
+        n.track_inspection(10.0)
+        self.assertFalse(n.inspecting())
+
+    def test_photo_check_without_recorder(self):
+        n = self.node
+        n.photo_check = True
+        self.roller(True, 1.0)
+        self.photos(n.insp["run"], False, at=0.0)        # 사진 상태가 오래돼 사진 모으기가 없다고 본다
+        n.belt_d = 124.0
+        n.track_inspection(10.0)
+        self.assertFalse(n.inspecting())                 # 예전처럼 벨트 거리로만 끝낸다
+
+    def test_reinspect_starts_new_run(self):
+        from std_msgs.msg import Bool
+        n = self.node
+        self.roller(True, 1.0)
+        first = n.insp["run"]
+        n.belt_d = 124.0
+        n.track_inspection(2.0)
+        self.assertFalse(n.inspecting())
+        n.on_reinspect(Bool(data=True))                  # 판정이 모름: 한 바퀴 다시
+        self.assertTrue(n.inspecting())
+        self.assertEqual(n.insp["run"], first + 1)
+        self.assertEqual(n.insp["d_max"] - n.insp["d_min"], 0.0)
+        self.roller(False, 3.0)
+        n.on_reinspect(Bool(data=True))                  # 롤러가 비었으면 무시한다
+        self.assertIsNone(n.insp)
+
     def test_no_reverse_when_done(self):
         n = self.node
         self.roller(True, 1.0)

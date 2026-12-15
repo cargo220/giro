@@ -46,6 +46,35 @@ class InspectRecorderTest(unittest.TestCase):
         self.assertNotEqual(r.run_dir, first)
         self.assertEqual(Path(self.saved[-1]).name, "frame-0001.png")
 
+    def test_status_counts_photo_angles(self):
+        r = self.rec
+        self.assertEqual(r.status()["run"], None)
+        busy = dict(BUSY, run=1)
+        for k in range(60):                                                     # 2 mm마다 약 6.4°, 120 mm
+            if 20 <= k < 26:
+                r.on_frame("img", k * 2.0, busy, True)                          # 팔이 가려 안 찍은 38°
+                continue
+            r.on_frame("img", k * 2.0, busy, False)
+        st = r.status()
+        self.assertEqual((st["run"], st["open"]), (1, True))
+        self.assertGreater(st["max_gap_deg"], 20.0)
+        self.assertFalse(st["complete"])                                        # 벨트는 돌았지만 사진에 빈 곳
+        for k in range(60, 100):                                                # 이어 돌아 빈 각도를 다시 지난다
+            r.on_frame("img", k * 2.0, busy, False)
+        self.assertTrue(r.status()["complete"])
+        r.on_frame("img", 200.0, dict(busy, done=True), False)                  # 검사가 끝나도 폴더 상태는 남는다
+        st = r.status()
+        self.assertEqual((st["run"], st["open"], st["complete"]), (1, False, True))
+        self.assertEqual(st["dir"], str(r.last_dir))
+
+    def test_new_folder_when_run_changes(self):
+        r = self.rec
+        r.on_frame("img", 0.0, dict(BUSY, run=1), False)
+        first = r.run_dir
+        r.on_frame("img", 10.0, dict(BUSY, run=2), False)                      # 판정이 모름이라 한 바퀴 더(같은 초)
+        self.assertNotEqual(r.run_dir, first)
+        self.assertEqual((r.status()["run"], r.status()["frames"]), (2, 1))
+
 
 if __name__ == "__main__":
     unittest.main()

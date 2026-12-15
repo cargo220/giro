@@ -351,9 +351,10 @@ class SortLoopTest(unittest.TestCase):
         self.assertEqual(arm_cmd.idle_action(True, done, with_basket)[2], "basket_cyl")
         self.assertIsNone(arm_cmd.idle_action(True, done, self.POSES))
 
-    def make(self, states, kinds, occupied=False, insp=None, poses=None, results=None):
-        """states: line/state 글을 차례로 낸다(끝나면 마지막 값). kinds: 구별 결과를 차례로 낸다."""
-        log = {"jobs": [], "moves": [], "reverse": 0, "said": []}
+    def make(self, states, kinds, occupied=False, insp=None, poses=None, results=None, judge=None, photos=None):
+        """states: line/state 글을 차례로 낸다(끝나면 마지막 값). kinds: 구별 결과를 차례로 낸다.
+        insp·photos는 사전을 넘기면 시험 도중 바꿀 수 있다. judge는 판정 결과 사전을 차례로 낸다."""
+        log = {"jobs": [], "moves": [], "reverse": 0, "said": [], "reinspect": 0, "judged": []}
         st = list(states)
         ks = list(kinds)
         res = list(results or [])
@@ -382,10 +383,107 @@ class SortLoopTest(unittest.TestCase):
         def reverse():
             log["reverse"] += 1
 
+        verdicts = list(judge) if judge is not None else None
+        log["photos"] = {"p": photos}                                     # 시험 도중 사진 도구 상태를 바꾼다
+
+        def judge_fn(folder, type_):
+            log["judged"].append(folder)
+            return verdicts.pop(0) if verdicts else None
+
+        def reinspect():
+            log["reinspect"] += 1
+
         loop = arm_cmd.SortLoop(read_state, lambda: insp, lambda: [], classify, run_job, move, reverse,
                                 lambda: poses or self.POSES, lambda: roller["occ"], lambda: "Idle",
-                                say=log["said"].append, sleep=lambda s: None, clock=iter(range(10**6)).__next__)
+                                say=log["said"].append, sleep=lambda s: None, clock=iter(range(10**6)).__next__,
+                                judge=judge_fn if verdicts is not None else None,
+                                read_photos=lambda: log["photos"]["p"],
+                                publish_reinspect=reinspect)
         return loop, log
+
+    DONE = {"active": True, "done": True, "run": 3, "range_mm": 124.0, "need_mm": 123.1}
+    PHOTOS = {"run": 3, "dir": "dataset/inspect/x", "frames": 40, "max_gap_deg": 7.0, "complete": True}
+    BASKETS = dict(POSES, basket_cyl={}, basket_ng={})
+
+    def test_verdict_sends_to_basket(self):
+        for result, dest in (("ok", "basket_cyl"), ("ng", "basket_ng")):
+            loop, log = self.make(["feed"], [], occupied=True, insp=dict(self.DONE), poses=self.BASKETS,
+                                  judge=[{"result": result, "score": 1.0}], photos=dict(self.PHOTOS))
+            self.assertTrue(loop.step())
+            self.assertEqual(log["judged"], ["dataset/inspect/x"])
+            self.assertEqual(log["jobs"], [("roller", dest, "cylinder")])
+
+    def test_unknown_looks_again_then_ng(self):
+        insp, photos = dict(self.DONE), dict(self.PHOTOS)
+        loop, log = self.make(["feed"], [], occupied=True, insp=insp, poses=self.BASKETS, photos=photos,
+                              judge=[{"result": "unknown", "relook": True, "why": "빈 곳"},
+                                     {"result": "unknown", "relook": True}])
+        self.assertTrue(loop.step())
+        self.assertEqual((log["reinspect"], log["jobs"]), (1, []))      # 한 바퀴 더 본다
+        self.assertTrue(loop.step())
+        self.assertEqual(len(log["judged"]), 1)                          # 같은 검사를 다시 판정하지 않는다
+        insp.update(run=4, done=False)                                   # 라인이 다시 본다
+        self.assertTrue(loop.step())
+        self.assertEqual(log["jobs"], [])
+        insp.update(done=True)
+        photos.update(run=4, dir="dataset/inspect/y")
+        self.assertTrue(loop.step())                                     # 다시 봐도 모름: 불량 자리(사람이 본다)
+        self.assertEqual(log["judged"], ["dataset/inspect/x", "dataset/inspect/y"])
+        self.assertEqual(log["jobs"], [("roller", "basket_ng", "cylinder")])
+        self.assertEqual(log["reinspect"], 1)
+
+    def test_no_recorder_goes_to_basket(self):
+        loop, log = self.make(["feed"], [], occupied=True, insp=dict(self.DONE), poses=self.BASKETS,
+                              judge=[], photos=None)                  # 사진 도구가 없다(inspect:=true 아님)
+        self.assertTrue(loop.step())
+        self.assertEqual(log["jobs"], [("roller", "basket_cyl", "cylinder")])
+        self.assertTrue(any("판정 없이" in m for m in log["said"]))
+
+    def test_missing_photos_or_failed_judge_looks_again(self):
+        # 사진 도구는 있는데 이 검사의 사진이 없거나 판정이 실패하면, 정상 바구니가 아니라 한 바퀴 더 → 불량 자리
+        for photos, verdicts in ((dict(self.PHOTOS, run=2), []), (dict(self.PHOTOS), [None, None])):
+            insp = dict(self.DONE)
+            loop, log = self.make(["feed"], [], occupied=True, insp=insp, poses=self.BASKETS, judge=verdicts,
+                                  photos=photos)
+            self.assertTrue(loop.step())
+            self.assertEqual((log["reinspect"], log["jobs"]), (1, []))
+            insp.update(run=4)
+            self.assertTrue(loop.step())
+            self.assertEqual(log["jobs"], [("roller", "basket_ng", "cylinder")])
+
+    def test_recorder_lost_while_looking_again(self):
+        insp = dict(self.DONE)
+        loop, log = self.make(["feed"], [], occupied=True, insp=insp, poses=self.BASKETS, photos=dict(self.PHOTOS),
+                              judge=[{"result": "unknown", "relook": True, "why": "빈 곳"}])
+        self.assertTrue(loop.step())
+        self.assertEqual(log["reinspect"], 1)
+        log["photos"]["p"] = None                                        # 다시 보는 중에 사진 도구가 끊겼다
+        insp.update(run=4)
+        self.assertTrue(loop.step())
+        self.assertEqual(log["jobs"], [("roller", "basket_ng", "cylinder")])  # 정상 바구니로 보내지 않는다
+        self.assertTrue(any("사진 도구가 끊겨" in m for m in log["said"]))
+
+    def test_unknown_that_looking_again_cannot_fix(self):
+        loop, log = self.make(["feed"], [], occupied=True, insp=dict(self.DONE), poses=self.BASKETS,
+                              judge=[{"result": "unknown", "relook": False, "why": "화면 상태 bad"}],
+                              photos=dict(self.PHOTOS))
+        self.assertTrue(loop.step())
+        self.assertEqual(log["reinspect"], 0)                            # 다시 돌려도 같다
+        self.assertEqual(log["jobs"], [("roller", "basket_ng", "cylinder")])
+        self.assertTrue(any("다시 학습" in m for m in log["said"]))
+
+    def test_ng_without_spot_waits(self):
+        poses = dict(self.POSES, basket_cyl={})
+        loop, log = self.make(["hold 1", "hold 1 검사 끝"], ["cyl", "cyl", "cyl"], occupied=True, insp=dict(self.DONE),
+                              poses=poses, judge=[{"result": "ng"}], photos=dict(self.PHOTOS))
+        self.assertTrue(loop.step())
+        self.assertTrue(loop.step())
+        self.assertEqual(log["jobs"], [])                                # 불량을 정상 바구니로 보내지 않는다
+        self.assertEqual(len([m for m in log["said"] if "basket_ng" in m and "저장돼 있지 않다" in m]), 1)
+        poses["basket_ng"] = {}                                          # 가르치면 옮긴다
+        loop.skip_hold = None
+        self.assertTrue(loop.step())
+        self.assertEqual(log["jobs"], [("roller", "basket_ng", "cylinder")])
 
     def test_panel_then_cylinder(self):
         loop, log = self.make(["hold 1", "feed", "hold 1", "feed"], ["4_tank", "cyl"])

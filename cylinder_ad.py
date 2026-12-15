@@ -608,8 +608,10 @@ def load_rgb(path):
     return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
 
 
-def read_inspect_dir(folder):
-    """inspect_record.py 폴더(frame-*.png + meta.jsonl) → frames. 각도는 벨트 위치 d로 다시 센다(0~360)."""
+def read_inspect_dir(folder, rev_mm=None):
+    """inspect_record.py 폴더(frame-*.png + meta.jsonl) → frames. 각도는 벨트 위치 d로 다시 센다(0~360).
+    rev_mm은 원기둥 한 바퀴의 벨트 거리(라인 설정 rev_mm). 없으면 REV_MM."""
+    rev_mm = REV_MM if rev_mm is None else float(rev_mm)
     folder = Path(folder)
     metas = {}
     mpath = folder / "meta.jsonl"
@@ -621,18 +623,25 @@ def read_inspect_dir(folder):
     files = sorted(folder.glob("frame-*.png"))
     if not files:
         raise SystemExit("frame-*.png가 없다: %s" % folder)
+    if metas:
+        # 사진 도구는 그림을 쓴 뒤 meta를 적는다. 아직 meta가 없는 장(쓰는 중)에 각도를 지어 넣지 않는다
+        files = [f for f in files if f.name in metas]
     d0 = None
     frames = []
     for i, f in enumerate(files):
         m = metas.get(f.name, {})
         d = m.get("d")
+        bgr = cv2.imread(str(f), cv2.IMREAD_COLOR)
+        if bgr is None:
+            continue                    # 읽다 만 그림은 뺀다(판정이 장 수·빈 각도로 다룬다)
         if d is not None and d0 is None:
             d0 = d
         if d is not None:
-            ang = ((d - d0) / REV_MM * 360.0) % 360.0
+            ang = ((d - d0) / rev_mm * 360.0) % 360.0
         else:
             ang = float(m.get("angle_deg", i * 360.0 / len(files)))
-        frames.append({"name": f.name, "path": str(f), "rgb": load_rgb(f), "angle": ang, "d": d})
+        frames.append({"name": f.name, "path": str(f), "rgb": cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB), "angle": ang,
+                       "d": d})
     return frames
 
 
@@ -688,11 +697,12 @@ def read_dataset_dir(folder, gap_sec=300):
     return out
 
 
-def read_any(folder):
-    """판정용: inspect 폴더면 한 바퀴, dataset 부품 폴더면 바퀴들. [(이름, frames)]."""
+def read_any(folder, rev_mm=None):
+    """판정용: inspect 폴더면 한 바퀴, dataset 부품 폴더면 바퀴들. [(이름, frames)].
+    rev_mm은 inspect 폴더의 각도에만 쓴다(촬영 도구 바퀴는 학습과 같게 REV_MM)."""
     folder = Path(folder)
     if any(folder.glob("frame-*.png")):
-        return [(folder.name, read_inspect_dir(folder))]
+        return [(folder.name, read_inspect_dir(folder, rev_mm))]
     turns = read_dataset_dir(folder)
     if not turns:
         raise SystemExit("사진이 없다: %s (frame-*.png 또는 capture_dataset의 *.png + *.json)" % folder)

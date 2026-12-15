@@ -55,7 +55,12 @@
 #   - line/reverse(True)가 오면(정렬 자리에 선 원기둥을 롤러가 차서 못 집음, arm_cmd.py sort loop) 벨트를 뒤로 돌려
 #     한 바퀴를 채운다. 뒤로 가면 부품이 롤러에서 멀어져 안전하다. 다 채우거나 reverse_max_mm를 가면 다시 공급한다.
 #     기다리던 원기둥은 같이 뒤로 갔다가 다시 정렬 자리에 온다.
-#   - 진행은 line/inspect(JSON)로 낸다: active, done, range_mm, need_mm, reversing.
+#   - 사진으로 확인(photo_check: true): 벨트 거리를 채워도, 사진 모으기(inspect_record.py)가 낸 line/inspect_photos가
+#     이 검사(run)의 둘레를 빈 각도 없이 다 찍었다(complete)고 해야 끝낸다. 카메라가 멈추거나 팔이 가려 사진 없이 지나간
+#     각도가 있으면 한 바퀴(rev_mm) 더 가는 동안 이어 돈다. 그래도 못 채우면 끝내고 판정이 그 빈 곳을 보고 모름을 낸다.
+#     사진 모으기가 photo_fresh_sec 넘게 아무것도 내지 않으면(inspect:=true로 안 띄움) 예전처럼 벨트 거리로만 끝낸다.
+#   - line/reinspect(True)가 오면(판정이 모름, arm_cmd.py sort loop) 검사 번호를 새로 매겨 한 바퀴를 처음부터 다시 본다.
+#   - 진행은 line/inspect(JSON)로 낸다: active, done, run(검사 번호), range_mm, need_mm, reversing, photo_wait.
 #
 # 구독  /blocks String, /conveyor/position Float32, /conveyor/moving Bool, /line/auto Bool, /line/arm_busy Bool
 # 발행  /conveyor/speed Int32, /conveyor/move Float32
@@ -142,9 +147,17 @@ class LineController(Node):
         self.state_path = str(p("state_path", "")) or None
         self.roller_occ = None          # 마지막으로 읽은 roller_occupied(None이면 아직 안 읽음)
         self.roller_read_at = 0.0
-        self.insp = None                # 검사 중이면 {"d_min", "d_max", "done"}
+        self.insp = None                # 검사 중이면 {"run", "d_min", "d_max", "done"}
+        self.insp_run = 0               # 검사 번호. 원기둥이 올라오거나 다시 볼 때마다 하나씩 는다
         self.reverse_req = False
         self.reverse_from = None
+        # 사진으로 확인(위 머리 주석). photo_max_gap_deg는 inspect_record.py가 쓴다(런치가 넘긴다)
+        self.photo_check = bool(p("photo_check", False))
+        self.photo_fresh_sec = float(p("photo_fresh_sec", 3.0))
+        self.photo_max_gap_deg = float(p("photo_max_gap_deg", 20.0))
+        self.photos = None              # 마지막 line/inspect_photos
+        self.photos_at = 0.0
+        self.photo_silent_warned = False
 
         self.tracks = {}
         self.next_id = 1
@@ -191,6 +204,8 @@ class LineController(Node):
         self.create_subscription(Bool, "line/auto", self.on_auto, 10)
         self.create_subscription(Bool, "line/arm_busy", self.on_arm_busy, 10)
         self.create_subscription(Bool, "line/reverse", self.on_reverse, 10)
+        self.create_subscription(Bool, "line/reinspect", self.on_reinspect, 10)
+        self.create_subscription(String, "line/inspect_photos", self.on_photos, 10)
         self.create_timer(0.05, self.tick)
         self.get_logger().info(
             "라인 제어: 축 %s, %.2f px/mm, 중앙 (%.0f, %.0f), 카메라 쪽 D%s, %s"
@@ -215,6 +230,24 @@ class LineController(Node):
 
     def on_reverse(self, msg):
         self.reverse_req = bool(msg.data)
+
+    def on_reinspect(self, msg):
+        if not msg.data:
+            return
+        if self.insp is None:
+            self.get_logger().warn("다시 보라는 요청이 왔지만 롤러에 원기둥이 없다")
+            return
+        self.start_inspection("판정이 모름이라 롤러 원기둥을 한 바퀴 다시 본다")
+        if self.state == "manual":
+            self.get_logger().warn("라인이 수동이라 벨트가 서 있다. a로 켜야 원기둥이 돈다")
+
+    def on_photos(self, msg):
+        try:
+            self.photos = json.loads(msg.data)
+        except ValueError:
+            return
+        self.photos_at = time.time()
+        self.photo_silent_warned = False
 
     def on_arm_busy(self, msg):
         self.arm_busy = bool(msg.data)
@@ -492,14 +525,38 @@ class LineController(Node):
             return
         self.roller_occ = occ
         if occ:
-            self.insp = {"d_min": self.belt_d, "d_max": self.belt_d, "done": False}
-            self.get_logger().info("롤러에 원기둥이 있다. 벨트가 %.0f mm(한 바퀴 + 여유) 돌 때까지 검사한다"
-                                   % (self.rev_mm + self.rev_margin_mm))
-        else:
-            if self.insp is not None:
-                self.get_logger().info("롤러가 비었다. 검사를 끝낸다")
-            self.insp = None
+            self.start_inspection("롤러에 원기둥이 있다")
+            return
+        if self.insp is not None:
+            self.get_logger().info("롤러가 비었다. 검사를 끝낸다")
+        self.insp = None
         self.report(force=True)
+
+    def start_inspection(self, why):
+        """검사 번호를 새로 매기고 지금 벨트 자리부터 한 바퀴를 센다."""
+        self.insp_run += 1
+        self.insp = {"run": self.insp_run, "d_min": self.belt_d, "d_max": self.belt_d, "done": False,
+                     "photo_wait": False}
+        self.get_logger().info("%s. 벨트가 %.0f mm(한 바퀴 + 여유) 돌 때까지 검사한다(검사 %d)"
+                               % (why, self.rev_mm + self.rev_margin_mm, self.insp_run))
+        self.report(force=True)
+
+    def photos_ready(self, now):
+        """이 검사의 사진이 둘레를 다 찍었는가. (예/아니오, 아니면 까닭). 사진 모으기가 없으면 예(벨트 거리로만)."""
+        if not self.photo_check:
+            return True, ""
+        if self.photos is None or now - self.photos_at > self.photo_fresh_sec:
+            if not self.photo_silent_warned:
+                self.photo_silent_warned = True
+                self.get_logger().warn("검사 사진 상태(line/inspect_photos)가 %.0f초 넘게 안 온다. 셀을 inspect:=true로"
+                                       " 띄웠는지 본다. 벨트 거리로만 검사를 끝낸다" % self.photo_fresh_sec)
+            return True, ""
+        ph = self.photos
+        if ph.get("run") != self.insp["run"]:
+            return False, "이 검사(%d)의 사진이 아직 없다" % self.insp["run"]
+        if not ph.get("complete"):
+            return False, "%d장, 둘레에 %.0f° 빈 곳이 있다" % (ph.get("frames", 0), ph.get("max_gap_deg", 360.0))
+        return True, ""
 
     def track_inspection(self, now):
         if not self.inspecting() or self.belt_d is None:
@@ -507,12 +564,25 @@ class LineController(Node):
         insp = self.insp
         insp["d_min"] = self.belt_d if insp["d_min"] is None else min(insp["d_min"], self.belt_d)
         insp["d_max"] = self.belt_d if insp["d_max"] is None else max(insp["d_max"], self.belt_d)
-        if insp["d_max"] - insp["d_min"] >= self.rev_mm + self.rev_margin_mm:
-            insp["done"] = True
-            self.get_logger().info("롤러 위 원기둥을 한 바퀴 다 돌렸다(벨트 %.1f mm)" % (insp["d_max"] - insp["d_min"]))
-            if self.state == "feed":
-                self.feed_since = now          # 공급 시간 제한은 지금부터 센다
-            self.report(force=True)
+        have = insp["d_max"] - insp["d_min"]
+        need = self.rev_mm + self.rev_margin_mm
+        if have < need:
+            return
+        ok, why = self.photos_ready(now)
+        if not ok and have < need + self.rev_mm:
+            if not insp["photo_wait"]:
+                insp["photo_wait"] = True
+                self.get_logger().info("벨트는 한 바퀴 돌렸지만 사진이 모자라(%s) 더 돌린다" % why)
+                self.report(force=True)
+            return
+        if not ok:
+            self.get_logger().warn("벨트를 %.0f mm 돌려도 사진이 모자란(%s) 채로 검사를 끝낸다. 판정이 모름으로 보고 한 번 더 보게 한다"
+                                   % (have, why))
+        insp["done"] = True
+        self.get_logger().info("롤러 위 원기둥을 한 바퀴 다 돌렸다(벨트 %.1f mm, 검사 %d)" % (have, insp["run"]))
+        if self.state == "feed":
+            self.feed_since = now          # 공급 시간 제한은 지금부터 센다
+        self.report(force=True)
 
     def step_reverse(self, now):
         far = (self.belt_d is not None and self.reverse_from is not None
@@ -697,9 +767,11 @@ class LineController(Node):
             have = (insp["d_max"] - insp["d_min"]) if insp["d_min"] is not None else 0.0
             need = self.rev_mm + self.rev_margin_mm
             text += " 검사 끝" if insp["done"] else " 검사 %.0f/%.0f mm" % (have, need)
+            if insp.get("photo_wait") and not insp["done"]:
+                text += " 사진 모자람"
             self.inspect_pub.publish(String(data=json.dumps({
-                "active": True, "done": insp["done"], "range_mm": round(have, 1), "need_mm": need,
-                "reversing": self.state == "reverse"})))
+                "active": True, "done": insp["done"], "run": insp.get("run"), "range_mm": round(have, 1),
+                "need_mm": need, "reversing": self.state == "reverse", "photo_wait": bool(insp.get("photo_wait"))})))
         elif self.roller_inspect:
             self.inspect_pub.publish(String(data=json.dumps({"active": False, "done": False, "range_mm": 0.0,
                                                              "need_mm": self.rev_mm + self.rev_margin_mm,
