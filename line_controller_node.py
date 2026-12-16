@@ -68,6 +68,8 @@
 #   S = (패널 길이 px + 띠 폭 sweep_ring_px) / |px_per_mm| / 2 + sweep_margin_mm, 상한 sweep_max_mm. 패널 길이는 카메라 줄의
 #   둘레 사각형(bx·w 또는 by·h)으로 재고, 없으면 sweep_len_px로 둔다. 한 부품은 한 번만 찍는다(세운 부품이 치워지면 다음 부품).
 #   구간마다 벨트 위치 D로 목표를 넘었는지 보고, 정해진 시간 안에 못 가면(벨트가 안 돎) 그만 찍고 정렬로 간다.
+#   처음 되돌아가는 구간은 패널의 그쪽 끝이 화면 경계(sweep_back_edge_px)를 넘지 않는 데까지만 간다(2026-12-16 Lee: 되돌아갈 때
+#   패널이 벨트 끝을 넘어갔다). 출발할 때 거리로 줄이고, 가는 중에도 카메라가 본 끝이 경계를 넘으면 그 구간을 끝낸다.
 #   진행은 line/inspect(JSON)로 낸다: active, done, run(촬영 번호), kind "sweep", leg(구간 0~2), half_mm.
 #   inspect_record.py(런치가 띄움. 평소 state/panel_live, sweep_save면 dataset/sweep)가 이것을 보고 사진을 벨트 위치와 함께
 #   찍는다. sort loop의 line2가 그 사진으로 판정한다(panel_judge.py). 롤러 검사와 같이 켜지 않는다.
@@ -179,6 +181,9 @@ class LineController(Node):
         self.sweep_margin_mm = float(p("sweep_margin_mm", 5.0))
         self.sweep_max_mm = float(p("sweep_max_mm", 50.0))       # 한쪽으로 가는 거리 상한(영역·벨트 끝)
         self.sweep_speed = abs(int(p("sweep_speed", 20)))        # 0~100. 20이면 8 mm/s
+        # 처음 되돌아가는 구간에서 패널의 그쪽 끝이 넘지 않을 화면 px(벨트 방향). 0이면 쓰지 않는다.
+        # 2026-12-16 Lee: 되돌아갈 때 패널이 벨트 끝을 넘어갔다(그쪽 벨트 끝은 cam2 화면 밖이다)
+        self.sweep_back_edge_px = float(p("sweep_back_edge_px", 0.0))
         p("sweep_save", False)          # 사진을 dataset/sweep에 모을지. 런치(launch/line_parts.py)가 쓴다
         self.sweep = None               # 찍는 중이거나 찍은 부품이 서 있으면 {"run", "legs", "i", …}
         self.sweep_run = 0
@@ -654,13 +659,26 @@ class LineController(Node):
                    self.sweep_max_mm)
         back = -self.camera_dir          # 처음에는 공급 반대쪽(들어오는 쪽)으로 간다. 벨트 끝에서 먼저 멀어진다
         d0 = self.belt_d
+        # 되돌아가는 쪽은 패널 끝이 화면 경계(sweep_back_edge_px)에 닿는 데까지만 간다
+        room = self.back_room_px(ext, back)
+        back_mm = half if room is None else max(0.0, min(half, room / abs(self.px_per_mm)))
         self.sweep_run += 1
-        self.sweep = {"run": self.sweep_run, "d0": d0, "half_mm": half, "length_px": length,
-                      "legs": [d0 + back * half, d0 - back * half, d0], "i": 0, "done": False}
-        self.get_logger().info("앞뒤 촬영 %d: 패널 길이 %.0f px%s, 띠 %.0f px → 한쪽 %.1f mm씩(%s, 속도 %d)" % (
+        self.sweep = {"run": self.sweep_run, "d0": d0, "half_mm": half, "back_mm": back_mm, "length_px": length,
+                      "back": back, "legs": [d0 + back * back_mm, d0 - back * half, d0], "i": 0, "done": False}
+        self.get_logger().info("앞뒤 촬영 %d: 패널 길이 %.0f px%s, 띠 %.0f px → 한쪽 %.1f mm씩(%s, 속도 %d)%s" % (
             self.sweep_run, length, "" if ext else "(못 재서 기본값)", self.sweep_ring_px, half,
-            "D%+.1f → D%+.1f → 처음 자리" % (back * half, -back * half), self.sweep_speed))
+            "D%+.1f → D%+.1f → 처음 자리" % (back * back_mm, -back * half), self.sweep_speed,
+            "" if back_mm >= half - 1e-9 else ". 되돌아가는 쪽은 패널 끝이 화면 %.0f px를 넘지 않게 %.1f mm만" % (
+                self.sweep_back_edge_px, back_mm)))
         self.enter("sweep")
+
+    def back_room_px(self, ext, back):
+        """되돌아가는 방향으로 패널 끝이 경계(sweep_back_edge_px)까지 남은 px. 경계를 쓰지 않거나 끝을 모르면 None."""
+        if self.sweep_back_edge_px <= 0 or ext is None:
+            return None
+        if self.px_per_mm * back > 0:                  # 되돌아갈 때 px가 커지는 쪽: 높은 끝이 경계로 간다
+            return self.sweep_back_edge_px - ext[1]
+        return ext[0] - self.sweep_back_edge_px
 
     def start_leg(self, now):
         sw = self.sweep
@@ -683,7 +701,16 @@ class LineController(Node):
         if self.belt_d is None:
             return
         target = sw["legs"][sw["i"]]
-        if (target - self.belt_d) * sw["sign"] <= 0:
+        over_edge = False
+        if sw["i"] == 0:
+            # 가는 중에도 본다. 카메라가 본 패널 끝이 경계를 넘었으면 남은 거리가 있어도 이 구간을 끝낸다
+            lead = self.lead_cluster()
+            room = self.back_room_px(self.cluster_extent(lead) if lead else None, sw.get("back", -self.camera_dir))
+            over_edge = room is not None and room < 0
+            if over_edge:
+                self.get_logger().info("앞뒤 촬영 %d: 패널 끝이 화면 %.0f px를 넘어 되돌아가기를 여기서 끝낸다(D %.1f)"
+                                       % (sw["run"], self.sweep_back_edge_px, self.belt_d))
+        if over_edge or (target - self.belt_d) * sw["sign"] <= 0:
             sw["i"] += 1
             if sw["i"] >= len(sw["legs"]):
                 self.finish_sweep("앞뒤 촬영 %d 끝. 처음 자리로 돌아와 다시 맞춘다" % sw["run"])

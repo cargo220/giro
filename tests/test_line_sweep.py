@@ -72,6 +72,36 @@ class SweepTest(unittest.TestCase):
         n.aligned()
         self.assertEqual(n.state, "hold")                      # 이 부품은 이미 찍었다
 
+    def test_back_leg_stops_at_edge_limit(self):
+        # 2026-12-16 Lee: 처음 되돌아갈 때 패널이 벨트 끝을 넘어갔다. 되돌아가는 쪽 패널 끝이 화면 경계(sweep_back_edge_px)를
+        # 넘지 않게 그쪽 거리만 줄인다. 반대쪽 거리는 그대로다
+        n = self.node
+        n.sweep_back_edge_px = 305.0
+        self.panel(10.0, ext=(170.0, 273.0))                   # 길이 103 px: 한쪽 50 mm(상한)이면 끝이 341 px까지 간다
+        n.state = "align"
+        n.aligned()
+        back = (305.0 - 273.0) / 1.3667                        # 23.4 mm
+        self.assertAlmostEqual(n.sweep["back_mm"], back, places=2)
+        self.assertEqual([round(d, 1) for d in n.sweep["legs"]], [round(100 - back, 1), 150.0, 100.0])
+        # 가는 중에도 본다: 카메라가 패널 끝을 경계 밖에서 보면 그 구간을 바로 끝낸다
+        n.belt_d = 100 - 5.0
+        self.panel(11.0, ext=(205.0, 308.0), x=256.0)
+        n.step_sweep(11.0)
+        self.assertEqual((n.sweep["i"], self.speeds[-1]), (1, 20))
+
+    def test_back_limit_off_or_far(self):
+        n = self.node
+        self.panel(10.0)                                       # 190~250, 한쪽 37.9 mm → 끝 302 px
+        n.sweep_back_edge_px = 305.0
+        n.state = "align"
+        n.aligned()
+        self.assertAlmostEqual(n.sweep["back_mm"], self.half(60.0), places=3)   # 경계 안이면 줄이지 않는다
+        n.sweep, n.swept, n.sweep_back_edge_px = None, False, 0.0              # 0이면 쓰지 않는다
+        self.panel(20.0, ext=(170.0, 273.0))
+        n.state = "align"
+        n.aligned()
+        self.assertAlmostEqual(n.sweep["back_mm"], 50.0, places=3)
+
     def test_distance_cap_and_unknown_length(self):
         n = self.node
         self.panel(10.0, ext=(130.0, 310.0))                   # 길이 180 px → 한쪽 81.8 mm라 상한 50

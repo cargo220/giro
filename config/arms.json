@@ -9,6 +9,7 @@
       "safe_z_mm": 120.4,
       "z_min_mm": 10,
       "pick_z_mm": null,
+      "basket_step_mm": 10.0,
       "travel_max_mm": 190.4
     },
     "arm2": {
