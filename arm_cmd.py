@@ -442,7 +442,7 @@ def cmd_sort(args, cfg):
             return 1
     print("종류 %s → %s에서 집어 %s에 놓는다" % (parts_table.name_with_look(table, kind), entry["pick"], entry["place"]))
     args.words = ["pick", entry["pick"], "place", entry["place"]]
-    args.item = part_item(kind, entry)
+    args.item = part_item(kind, entry, name)
     return cmd_pick_place(args, cfg)
 
 
@@ -471,9 +471,13 @@ RELOOK_MAX = 1                  # 판정이 모름이면 한 바퀴 더 보는 �
 VERDICT_WORD = {"ok": "정상", "ng": "불량", "unknown": "모름", None: "판정 없음"}
 
 
-def part_item(kind, entry):
-    """작업에 실어 보낼 부품 정보(셀이 순서 기록에 적는다)."""
-    return {"kind": kind, "color": entry.get("color"), "look": entry.get("look"), "pick": entry.get("pick")}
+def part_item(kind, entry, seen=None):
+    """작업에 실어 보낼 부품 정보(셀이 순서 기록에 적는다). 색은 카메라가 본 색(seen)을 먼저 쓴다. 종류는 형태로
+    고르니(parts_table.classify) 가르친 색과 다를 수 있고, arm1은 이 색으로 바구니를 고른다."""
+    import parts_table
+    seen = seen if seen is not None else entry.get("seen")
+    color = seen if seen in parts_table.COLORS else entry.get("color")
+    return {"kind": kind, "color": color, "look": entry.get("look"), "pick": entry.get("pick")}
 
 
 def hold_count(state_text):
@@ -801,7 +805,8 @@ def cmd_sort_loop(args, cfg):
             shape = {k: m for k, (m, _sd) in part_shapes.summarize([g[3] for g in got]).items()}
             kind, why, ranked = parts_table.classify(tab, name, shape)
             print("구별: 카메라 이름 %s, 가까운 종류 %s" % (name, ", ".join("%s %.1f" % (k, d) for d, k in ranked[:3]) or "-"))
-            return kind, (tab["parts"].get(kind) if kind else None), why
+            # 본 색을 실어 보낸다(형태로 고른 종류의 가르친 색과 다를 수 있다, part_item)
+            return kind, (dict(tab["parts"][kind], seen=name) if kind else None), why
 
         def run_job(pick, place, item):
             return run_pick_place(args, cfg, link, arm, pick, place, confirm=False, item=item)

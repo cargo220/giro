@@ -48,17 +48,50 @@ class PartsTableTest(unittest.TestCase):
                 kind, why, ranked = pt.classify(t, "BLUE", s)
                 self.assertEqual(kind, want, (why, ranked[:2]))
 
-    def test_color_narrows_candidates(self):
+    def test_shape_first_color_breaks_ties(self):
+        # 2026-12-15 Lee: 형태로 먼저 고르고 색은 덧붙여 본다. 색으로 먼저 거르면 가르치지 않은 색의 같은 모양을 못 알아봤다.
         t = self.table()
         kind, _, ranked = pt.classify(t, "RED", FENDER)
         self.assertEqual(kind, "6_fender")
-        self.assertEqual([k for _, k in ranked], ["6_fender"])        # 빨강은 6_fender만 후보
-        kind, why, _ = pt.classify(t, "GREEN", FENDER)
+        self.assertEqual(len(ranked), 4)                              # 색과 상관없이 모두 견준다
+        self.assertEqual(pt.classify(t, "GREEN", FENDER)[0], "6_fender")   # 가르치지 않은 색이어도 모양으로
+        self.assertEqual(pt.classify(t, "OBJ", FENDER)[0], "6_fender")
+        # 모양이 같은 종류가 색마다 있으면 색으로 가른다
+        t2 = pt.learn(t, "6_fender_blue", "BLUE", samples(FENDER, seed=11))
+        self.assertEqual(pt.classify(t2, "BLUE", FENDER)[0], "6_fender_blue")
+        self.assertEqual(pt.classify(t2, "RED", FENDER)[0], "6_fender")
+        # 그 모양의 어느 색과도 안 맞으면: 집기·놓기가 다르면 모름, 같으면 가장 가까운 것
+        kind, why, _ = pt.classify(t2, "GREEN", FENDER)
         self.assertIsNone(kind)
-        self.assertIn("GREEN", why)
-        kind, _, ranked = pt.classify(t, "OBJ", FENDER)               # 색이 없으면 모두 후보
-        self.assertEqual(kind, "6_fender")
-        self.assertEqual(len(ranked), 4)
+        self.assertIn("헷갈린다", why)
+        t3 = pt.set_spot(t2, "6_fender_blue", "pick", "pick_6_fender")
+        self.assertIn(pt.classify(t3, "GREEN", FENDER)[0], ("6_fender", "6_fender_blue"))
+
+    def test_taught_color_wins_over_slightly_closer_shape(self):
+        # 원기둥 지문은 색끼리 가깝다(빨강↔노랑 1.5). 빨강 원기둥이 노랑 지문에 조금 더 가깝게 나와도 빨강으로 간다(판정 종류)
+        t = self.table()
+        yellow = dict(CYL, px=4400, sol=0.98)
+        t = pt.learn(t, "cylinder_yellow", "YELLOW", samples(yellow, seed=12), pick="pick_cyl", place="roller")
+        t = pt.set_judge(pt.set_judge(t, "cylinder", "M1"), "cylinder_yellow", "M3")
+        between = {k: CYL[k] * 0.4 + yellow[k] * 0.6 for k in CYL}            # 노랑 쪽에 더 가깝다
+        d = {k: dd for dd, k in pt.classify(t, "BLUE", between)[2]}
+        self.assertLess(d["cylinder_yellow"], d["cylinder"])
+        self.assertEqual(pt.classify(t, "BLUE", between)[0], "cylinder")
+        self.assertEqual(pt.classify(t, "YELLOW", between)[0], "cylinder_yellow")
+        self.assertEqual(pt.family("cylinder_yellow"), "cylinder")
+        self.assertEqual((pt.family("rear_blue"), pt.family("4_tank"), pt.family("u_shape")), ("rear", "4_tank", "u_shape"))
+
+    def test_shape_family_beats_color(self):
+        # 2026-12-15 현장: 초록 방패(가르치지 않은 색)를 올렸더니 초록으로 가르친 부메랑으로 골랐다. 모양 종류가 먼저다
+        shield = {"w": 78, "h": 64, "px": 3392, "M": 77, "m": 62, "sol": 0.71, "den": 0.67, "per": 304}
+        boomer = {"w": 93, "h": 41, "px": 2157, "M": 96, "m": 40, "sol": 0.59, "den": 0.56, "per": 330}
+        t = {"parts": {}}
+        t = pt.learn(t, "rear_blue", "BLUE", samples(shield, seed=13))
+        t = pt.learn(t, "boomerang_green", "GREEN", samples(boomer, seed=14))
+        near_boomer = {k: shield[k] * 0.75 + boomer[k] * 0.25 for k in shield}   # 방패 쪽이지만 부메랑과도 아주 멀지는 않다
+        d = {k: dd for dd, k in pt.classify(t, "GREEN", near_boomer)[2]}
+        self.assertLess(d["rear_blue"], d["boomerang_green"])
+        self.assertEqual(pt.classify(t, "GREEN", near_boomer)[0], "rear_blue")
 
     def test_unknown_and_ambiguous(self):
         t = self.table()

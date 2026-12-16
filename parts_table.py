@@ -10,9 +10,11 @@
 #
 # 모양 지문은 값마다 [가운데값, 흔들림]이다. 가르칠 때 부품을 여러 번 놓고 모은다(arm_cmd.py <팔> learn <종류>).
 # 구별은 이렇게 한다.
-#   1. 카메라가 색 이름(RED·BLUE·GREEN·YELLOW)으로 내면 그 색의 종류만 후보로 둔다. OBJ처럼 색이 없으면 모두 후보다.
-#   2. 후보마다 모양 값의 차이를 흔들림으로 나눠 평균 낸 거리를 잰다(흔들림이 너무 작으면 바닥값을 쓴다).
-#   3. 가장 가까운 종류가 MAX_DIST 안이고, 2등과 MIN_GAP 넘게 떨어져야 그 종류다. 아니면 "모름"으로 집지 않는다.
+#   1. 모든 종류와 모양 값의 차이를 흔들림으로 나눠 평균 낸 거리를 잰다(흔들림이 너무 작으면 바닥값을 쓴다).
+#   2. 모양 종류(이름 끝의 _red·_blue·_green·_yellow를 뗀 것)를 먼저 고르고, 그 안의 색 변형은 카메라 색
+#      (RED·BLUE·GREEN·YELLOW)으로 가른다. 그 색으로 가르친 변형이 없으면 모양으로 가장 가까운 것(2026-12-15).
+#      같은 모양을 다른 색으로 가르칠 때는 이름을 <모양>_<색>으로 짓는다(예: rear_green).
+#   3. 못 가르면 집기·놓기가 같을 때만 가장 가까운 것, 아니면 "모름"으로 집지 않는다.
 # 놓는 방향을 정해 두니 가로·세로(w, h)도 지문에 넣는다. 방향이 다르면 w·h가 달라져 멀어진다.
 #
 #   python3 parts_table.py                          # 표를 보인다
@@ -142,22 +144,57 @@ def distance(entry, shape):
     return math.sqrt(sum(terms) / len(terms)) if terms else float("inf")
 
 
+COLOR_SUFFIXES = ("_red", "_blue", "_green", "_yellow")
+
+
+def family(kind):
+    """모양 종류 이름. 같은 모양을 색마다 가르친 종류는 이름 끝의 색(_red·_blue·_green·_yellow)을 뗀 것끼리 같다
+    (cyl·cyl_red → cyl, boomerang·boomerang_green → boomerang, rear_blue → rear)."""
+    low = kind.lower()
+    for suffix in COLOR_SUFFIXES:
+        if low.endswith(suffix) and len(low) > len(suffix):
+            return kind[:-len(suffix)]
+    return kind
+
+
 def classify(table, name, shape):
     """카메라가 낸 이름(색 이름이거나 OBJ)과 모양 값으로 종류를 고른다.
-    (종류 또는 None, 이유, [(거리, 종류) 가까운 순])."""
+    (종류 또는 None, 이유, [(거리, 종류) 가까운 순]).
+    모양 종류(family)를 먼저 고르고, 색은 같은 모양의 색 변형끼리 가를 때 쓴다(2026-12-15 Lee). 예전에는 색으로 먼저
+    걸러, 가르치지 않은 색의 부품을 그 색으로 가르친 다른 모양(초록 방패 → 초록 부메랑)으로 골랐다.
+      1. 모든 종류와 모양 거리를 잰다. 가장 가까운 것이 MAX_DIST 밖이면 모름.
+      2. 모양 종류마다 가장 가까운 거리로 견줘, MAX_DIST 안에서 1등과 MIN_GAP 안의 모양 종류만 남긴다. 둘 이상이면
+         카메라 색으로 가르친 변형이 있는 모양 종류로 좁힌다.
+      3. 남은 모양 종류의 변형 가운데 카메라 색으로 가르친 것이 있으면 그것(원기둥은 색마다 판정 종류가 달라, 모양이
+         조금 더 가까운 다른 색 원기둥으로 가면 안 된다). 없으면(가르치지 않은 색) 모양으로 가장 가까운 것.
+      4. 그래도 MIN_GAP 안에 여럿이면 집기·놓기·판정 종류가 모두 같을 때만 가장 가까운 것, 아니면 모름."""
     parts = table.get("parts", {})
-    cands = {k: e for k, e in parts.items()
-             if name not in COLORS or e.get("color") in (None, name)}
-    if not cands:
-        why = "가르친 종류가 없다" if not parts else "%s 색으로 가르친 종류가 없다" % name
-        return None, why, []
-    ranked = sorted((distance(e, shape), k) for k, e in cands.items())
+    if not parts:
+        return None, "가르친 종류가 없다", []
+    ranked = sorted((distance(e, shape), k) for k, e in parts.items())
     best_d, best = ranked[0]
     if best_d > MAX_DIST:
         return None, "어느 종류와도 멀다(가장 가까운 %s, 거리 %.1f > %.1f)" % (best, best_d, MAX_DIST), ranked
-    if len(ranked) > 1 and ranked[1][0] - best_d < MIN_GAP:
-        return None, "%s와 %s가 헷갈린다(거리 %.1f, %.1f)" % (best, ranked[1][1], best_d, ranked[1][0]), ranked
-    return best, "", ranked
+    colored = name in COLORS
+
+    def has_color(k):
+        return parts[k].get("color") in (None, name)
+    fam_best = {}
+    for d, k in ranked:
+        fam_best.setdefault(family(k), d)
+    fams = [f for f, d in sorted(fam_best.items(), key=lambda x: x[1]) if d <= MAX_DIST and d - best_d < MIN_GAP]
+    if len(fams) > 1 and colored:
+        with_color = [f for f in fams if any(family(k) == f and has_color(k) for k in parts)]
+        if with_color:
+            fams = with_color
+    cands = [(d, k) for d, k in ranked if family(k) in fams]
+    if colored and any(has_color(k) for _, k in cands):
+        cands = [(d, k) for d, k in cands if has_color(k)]
+    close = [(d, k) for d, k in cands if d - cands[0][0] < MIN_GAP]
+    acts = {(parts[k].get("pick"), parts[k].get("place"), parts[k].get("judge_type")) for _, k in close}
+    if len(close) == 1 or len(acts) == 1:
+        return close[0][1], "", ranked
+    return None, "%s와 %s가 헷갈린다(거리 %.1f, %.1f)" % (close[0][1], close[1][1], close[0][0], close[1][0]), ranked
 
 
 def describe(table):

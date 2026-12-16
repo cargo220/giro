@@ -321,6 +321,16 @@ class SortCommandTest(unittest.TestCase):
 
 
 
+class PartItemTest(unittest.TestCase):
+    def test_records_seen_color(self):
+        # 형태로 고른 종류의 가르친 색이 아니라 카메라가 본 색을 순서 기록에 적는다(arm1이 색으로 바구니를 고른다)
+        entry = {"color": "RED", "look": "빨강 H 모양", "pick": "pick_4_tank"}
+        self.assertEqual(arm_cmd.part_item("4_tank", entry, "GREEN")["color"], "GREEN")
+        self.assertEqual(arm_cmd.part_item("4_tank", entry, "OBJ")["color"], "RED")
+        self.assertEqual(arm_cmd.part_item("4_tank", entry)["color"], "RED")
+        self.assertEqual(arm_cmd.part_item("4_tank", dict(entry, seen="BLUE"))["color"], "BLUE")   # sort loop는 entry에 싣는다
+
+
 class LineAutoTest(unittest.TestCase):
     """sort loop가 라인 자동을 스스로 켠다(2026-12-15 Lee: y를 누르고도 라인이 manual이라 멈춘 것처럼 보였다)."""
 
