@@ -60,7 +60,12 @@ def parse_status(line):
     m = STATUS_RE.match(line)
     if not m:
         return None
-    v = [float(x) for x in m.groups()[1:]]
+    try:
+        v = [float(x) for x in m.groups()[1:]]
+    except ValueError:
+        # USB 오류로 깨진 줄(674.4.18 같은 숫자)은 상태 줄이 아닌 것으로 본다. 2026-12-15 셀이 여기서 float 변환에
+        # 터져 "내부 오류로 포트를 놓는다"로 컨트롤러를 끊긴 것으로 뒀다. 다음 상태 줄이 곧 온다.
+        return None
     a, b, c, d, x, y, z = v[0:7]
     return {"state": m.group(1),
             "joints": {"J1": x, "J2": y, "J3": z, "J4": a, "J5": b, "J6": c},

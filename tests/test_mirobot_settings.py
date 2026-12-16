@@ -27,5 +27,17 @@ class SettingsTest(unittest.TestCase):
             mb.parse_wanted(["110=6000"])
 
 
+GOOD = ("<Idle,Angle(ABCDXYZ):0.000,-25.738,79.998,674.418,-79.988,-30.319,56.047,"
+        "Cartesian coordinate(XYZ RxRyRz):23.661,-134.018,105.613,0.000,0.000,0.000,Pump PWM:0,Valve PWM:0,Motion_MODE:0>")
+
+
+class StatusLineTest(unittest.TestCase):
+    def test_broken_number_is_not_a_status(self):
+        # 2026-12-15 현장: USB 오류로 깨진 상태 줄(674.4.18)에서 float 변환이 터져 셀이 컨트롤러를 끊긴 것으로 뒀다
+        self.assertEqual(mb.parse_status(GOOD)["pose"]["z"], 105.613)
+        for bad in (GOOD.replace("674.418", "674.4.18"), GOOD.replace("-30.319", "-"), GOOD.replace("23.661", ".")):
+            self.assertIsNone(mb.parse_status(bad))
+
+
 if __name__ == "__main__":
     unittest.main()

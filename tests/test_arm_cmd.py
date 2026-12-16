@@ -321,6 +321,52 @@ class SortCommandTest(unittest.TestCase):
 
 
 
+class LineAutoTest(unittest.TestCase):
+    """sort loop가 라인 자동을 스스로 켠다(2026-12-15 Lee: y를 누르고도 라인이 manual이라 멈춘 것처럼 보였다)."""
+
+    def make(self, start="manual", refuse=False):
+        t = {"now": 0.0}
+        st = {"state": start}
+        sent = []
+
+        def publish(on):
+            sent.append(on)
+            if not refuse:
+                st["state"] = ("feed" if on else "manual")
+
+        def sleep(sec):
+            t["now"] += sec
+        return st, sent, publish, (lambda: st["state"]), (lambda: t["now"]), sleep
+
+    def test_turns_on_and_waits_for_state(self):
+        st, sent, publish, read, clock, sleep = self.make()
+        self.assertTrue(arm_cmd.set_line_auto(publish, read, True, clock=clock, sleep=sleep))
+        self.assertEqual((sent[-1], st["state"]), (True, "feed"))
+        self.assertTrue(arm_cmd.set_line_auto(publish, read, False, clock=clock, sleep=sleep))
+        self.assertEqual(st["state"], "manual")
+
+    def test_already_on_sends_nothing(self):
+        st, sent, publish, read, clock, sleep = self.make(start="hold")
+        self.assertTrue(arm_cmd.set_line_auto(publish, read, True, clock=clock, sleep=sleep))
+        self.assertEqual(sent, [])
+
+    def test_line_refuses(self):
+        # 카메라 줄이 안 오면 라인이 자동을 켜지 않는다. 다시 보내다 기다림이 끝나면 False
+        st, sent, publish, read, clock, sleep = self.make(refuse=True)
+        self.assertFalse(arm_cmd.set_line_auto(publish, read, True, wait=3.0, clock=clock, sleep=sleep))
+        self.assertGreater(len(sent), 1)
+        self.assertLessEqual(clock(), 3.5)
+
+    def test_manual_with_suffix(self):
+        st, sent, publish, read, clock, sleep = self.make(start="manual 검사 0/123 mm", refuse=True)
+        self.assertFalse(arm_cmd.set_line_auto(publish, read, True, wait=1.0, clock=clock, sleep=sleep))
+        self.assertTrue(arm_cmd.set_line_auto(publish, read, False, clock=clock, sleep=sleep))
+
+    def test_no_state_yet(self):
+        st, sent, publish, read, clock, sleep = self.make(start=None, refuse=True)
+        self.assertFalse(arm_cmd.set_line_auto(publish, read, True, wait=1.0, clock=clock, sleep=sleep))
+
+
 class SortLoopTest(unittest.TestCase):
     """sort loop: 처음 한 번만 확인받고, 부품이 설 때마다 구별해서 옮긴다. 원기둥은 롤러 검사와 맞물린다."""
     POSES = {"pick_4_tank": {}, "poly_drop": {"belt": "line2"}, "pick_cyl": {}, "roller": {}, "park": {}}

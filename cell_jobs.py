@@ -40,6 +40,9 @@ def settings(cfg, arm):
         # 집은 뒤 들고 옮기는 높이. 없으면 안전 높이로 올라가 옮기고, 있으면 집는 높이·놓는 높이 가운데 높은 쪽
         # + 이 값(mm)까지만 들어 옆으로 옮긴다(2026-12-10 arm2: 원기둥을 20 mm만 들어 바로 롤러로).
         "carry_mm": get("carry_mm"),
+        # 들고 옮기는 높이의 바닥(mm). 무엇을 들든 이 높이 아래로는 옆으로 옮기지 않는다. 2026-12-15 arm2: 패널을
+        # 50 + carry만큼만 들어 옮기다 롤러 위 원기둥(위 약 86)에 닿았다. travel_max_mm보다 높으면 받지 않는다.
+        "carry_z_mm": get("carry_z_mm"),
         # 옆으로 옮기는 높이의 상한(mm). 위 조명을 낮춰 높이 옮기면 닿는다(2026-12-14). 없으면 상한 없음.
         "travel_max_mm": get("travel_max_mm"),
         "joint_feed_deg_min": get("joint_feed_deg_min", DEFAULT_JOINT_FEED),
@@ -213,6 +216,16 @@ def _plan_pick_place(cmd, status, s, poses, calib, own_line):
             raise JobRejected("config/arms.json의 carry_mm이 숫자가 아니다: %r" % (carry,))
         if carry <= 0:
             raise JobRejected("config/arms.json의 carry_mm은 0보다 커야 한다: %g" % carry)
+    floor = s.get("carry_z_mm")
+    if floor is not None:
+        try:
+            floor = _num(floor, "carry_z_mm")
+            cap = None if s.get("travel_max_mm") is None else _num(s["travel_max_mm"], "travel_max_mm")
+        except ValueError as exc:
+            raise JobRejected("config/arms.json: %s" % exc)
+        if cap is not None and floor > cap + 1e-9:
+            raise JobRejected("config/arms.json의 carry_z_mm %.1f이 위 조명 아래 상한 travel_max_mm %.1f보다 높다"
+                              % (floor, cap))
     now = status["pose"]
     steps = _holds([pick_belt, place_belt], own_line)
     last = [None]
@@ -240,6 +253,10 @@ def _plan_pick_place(cmd, status, s, poses, calib, own_line):
         # 집는 높이·놓는 높이 가운데 높은 쪽 + carry까지만 곧게 든다(흡착한 채라 천천히)
         travel = max(pick["z"], place["z"]) + carry
         move(dict(pick, z=travel), slow)
+    if floor is not None and floor > travel:
+        # 처음 떼어 드는 구간만 천천히 했으니, 바닥 높이까지는 집은 자리에서 곧게 빠르게 든다
+        travel = floor
+        move(dict(pick, z=travel), fast)
     move(dict(place, z=travel), fast)
     # 놓기: 놓는 자리 위에서 접근 높이까지 빠르게, 놓는 높이까지 천천히 곧게 내려간다.
     if travel > place["z"] + up:

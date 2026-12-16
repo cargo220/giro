@@ -44,7 +44,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 
-DONE_WAIT_SEC = 60.0        # 작업이 끝났다는 done을 기다리는 최대 시간
+DONE_WAIT_SEC = 600.0       # 작업이 끝났다는 done을 기다리는 최대 시간. 팔 이동에는 시간 제한이 없고(셀이 멈춤만 실패로 본다) 이것은 노드가 죽었을 때만 걸린다(2026-12-15 60 → 600)
 STABLE_WAIT_SEC = 2.0       # 블럭이 안정되길 기다리는 최대 시간
 STOP_ACK_SEC = 1.0          # stop을 보낸 뒤 노드가 받았다는 done을 기다리는 시간
 MOVED_PX = 3.0              # y를 받은 뒤 블럭이 이만큼(px) 넘게 움직였으면 보내지 않는다
@@ -522,6 +522,31 @@ def idle_action(occupied, insp, poses, dest=CYL_BASKET):
     return None
 
 
+def set_line_auto(publish, read_state, on, wait=3.0, clock=time.monotonic, sleep=time.sleep):
+    """라인 자동을 켜거나(on) 끈다. line/state가 바뀔 때까지 0.3초마다 다시 보내고, wait초 안에 바뀌면 True.
+    이미 그 상태면 보내지 않는다. 라인은 카메라 줄이 안 오면 자동을 켜지 않는다(line_controller_node.set_auto)."""
+    def matches():
+        state = read_state()
+        if state is None:
+            return False
+        manual = state.startswith("manual")     # "manual (카메라 끊김)", "manual 검사 …"처럼 뒤에 붙는다
+        return (not manual) if on else manual
+    if matches():
+        return True
+    end = clock() + wait
+    while True:
+        publish(on)
+        step_end = min(end, clock() + 0.3)
+        while clock() < step_end:
+            if matches():
+                return True
+            sleep(0.05)
+        if matches():
+            return True
+        if clock() >= end:
+            return False
+
+
 class SortLoop:
     """sort loop 한 바퀴씩(step). ROS·팔·파일은 넘겨받은 함수로만 만져 시험에서 바꿔 끼운다."""
 
@@ -795,10 +820,26 @@ def cmd_sort_loop(args, cfg):
         for spot, why in ((PARK_SPOT, "롤러에 올린 뒤 팔을 치울 자리"), (CYL_BASKET, "정상 원기둥을 넣을 바구니"),
                           (CYL_NG, "불량(다시 봐도 모름) 원기둥을 놓을 자리")):
             print("%s %s: %s" % ("있음" if spot in poses else "없음", spot, why))
-        print("라인(%s)을 자동(a)으로 켜 두면, 부품이 설 때마다 구별해서 옮긴다. Ctrl+C로 끝낸다" % line_name)
-        if input("시작할까? y를 누르면 그다음부터는 묻지 않고 팔이 움직인다 [y/N] ").strip().lower() != "y":
+        print("y를 누르면 라인(%s) 자동을 켜(벨트가 돈다) 부품이 설 때마다 구별해서 옮긴다. Ctrl+C로 끝낸다" % line_name)
+        if input("시작할까? y를 누르면 그다음부터는 묻지 않고 팔·벨트가 움직인다 [y/N] ").strip().lower() != "y":
             print("취소")
             return 1
+        auto_pub = link.node.create_publisher(Bool, topic("line/auto"), 10)
+        end = time.monotonic() + 2.0
+        while latest["state"] is None and time.monotonic() < end:     # 라인 상태는 1초마다 온다
+            time.sleep(0.05)
+        was_manual = latest["state"] is None or latest["state"].startswith("manual")
+        if set_line_auto(lambda on: auto_pub.publish(Bool(data=on)), lambda: latest["state"], True):
+            print("라인 자동: %s" % ("켰다" if was_manual else "이미 켜져 있었다"))
+        else:
+            print("주의: 라인 자동이 켜지지 않았다(지금 %s). 카메라 줄이 안 오면 라인이 켜지 않는다. 런치 로그를 보고 "
+                  "벨트 칸에서 a로 켠다. sort loop는 기다린다" % (latest["state"] or "라인 상태 없음"))
+
+        def auto_back():
+            # 시작 전에 꺼져 있었으면 끝낼 때 다시 꺼 벨트를 세운다(팔이 멈췄는데 벨트가 부품을 계속 가져오지 않게)
+            if was_manual:
+                ok = set_line_auto(lambda on: auto_pub.publish(Bool(data=on)), lambda: latest["state"], False)
+                print("라인 자동: %s" % ("껐다(벨트 정지)" if ok else "끄지 못했다. 벨트 칸에서 a로 끈다"))
         loop = SortLoop(lambda: latest["state"], lambda: latest["inspect"], collect, classify, run_job, move,
                         lambda: reverse_pub.publish(Bool(data=True)),
                         lambda: arm_teleop.load_poses().get(args.arm, {}),
@@ -810,8 +851,10 @@ def cmd_sort_loop(args, cfg):
                 pass
         except KeyboardInterrupt:
             print("\nsort loop를 끝낸다(%s)" % loop.summary())
+            auto_back()
             return 0
         print("sort loop가 멈췄다(%s)" % loop.summary())
+        auto_back()
         return 1
     finally:
         link.close()

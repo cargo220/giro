@@ -24,13 +24,16 @@ import mirobot as mb
 POLL = conveyor.EXBOX_POLL       # 상태 묻기 주기
 NO_REPLY_SEC = 1.0               # 이만큼 상태 줄이 없으면 NoReply
 REJECT_SEC = 0.4                 # 보낸 뒤 이만큼 지나 Idle인데 안 닿았으면 받지 않은 이동
-TIMEOUT_MARGIN_SEC = 5.0         # 거리 ÷ 속도로 잡은 시간보다 이만큼 넘게 안 닿으면 실패
+TIMEOUT_MARGIN_SEC = 5.0         # 거리 ÷ 속도로 잡은 예상 도착에 더하는 여유. 실패 기준이 아니라 끊겼을 때 남의 벨트를 잡아 둘 시각이다
+STALL_SEC = 10.0                 # 팔 이동 중 팔이 이만큼 그대로이거나 상태 줄이 없으면 실패(시간 제한은 없다, 2026-12-15 Lee)
 ARRIVE_TOL = 0.5                 # 도착으로 보는 거리(mm)와 각도(°)
 ARRIVE_HITS = 2                  # 이만큼 연속으로 읽혀야 도착
 RESUME_SEC = 1.5                 # ~를 보낸 뒤 이만큼 넘게 Hold면 실패
 HOLD_LEASE_SEC = 1.5             # 잡기 요청이 이만큼 넘게 안 오면 풀림
 HOLD_REPEAT_SEC = 0.5            # 남의 벨트 잡기 요청을 다시 보내는 주기
 HOLD_WAIT_SEC = 2.0              # 이 안에 남의 벨트가 서지 않으면 작업 실패
+OWN_STILL_WAIT_SEC = 5.0         # 팔을 움직이기 전에 자기 벨트가 이 안에 서지 않으면 작업 실패
+MOTION_KINDS = ("move", "jog", "jog_joint")
 STOPPED_SEC = 0.3                # D축 위치가 이만큼 그대로면 벨트가 선 것
 BELT_END_TOL = 0.05              # 보낸 벨트 이동이 끝났다고 보는 D축 거리(mm)
 ARM_STILL_SEC = 1.5              # 실패한 작업의 남의 벨트는 팔이 이만큼 그대로일 때 놓는다
@@ -283,10 +286,8 @@ class CellController:
                 "joints": dict(last["joints"]) if last else None,
                 "d": last["d"] if last else None,
                 "pump": last["pump"] if last else None,
-                # step은 지금 하는 단계 번호(1부터)다.
-                "job": None if job is None else {"id": job["id"], "op": job["op"],
-                                                 "step": min(job["i"] + 1, len(job["steps"])),
-                                                 "steps": len(job["steps"])},
+                # step은 지금 하는 단계 번호(1부터)다. 벨트가 서기를 기다리는 단계(own_still)는 세지 않는다.
+                "job": None if job is None else self._job_progress(job),
                 "halted": self._halted,
                 "roller_occupied": cell_state.load(self.state_path)["roller_occupied"],
                 "log": [list(e) for e in self._log],
@@ -631,10 +632,21 @@ class CellController:
                 belt = (poses.get(place_name) or {}).get("belt")
                 if belt and belt != self.line:
                     queue_line = belt
+        if any(step[0] in MOTION_KINDS for step in steps):
+            # 팔 이동은 자기 벨트가 선 뒤에 보낸다. 벨트가 M21 D 조각으로 도는 사이에 끼운 팔 이동(M20)을 컨트롤러가
+            # 하지 않았다(2026-12-15 롤러 → basket_cyl: "Info,M20: Cartesian mode start.." 뒤 Idle로 실패).
+            # 라인은 arm_busy를 보고 벨트를 세우지만 0.1~0.2초 늦으니 셀이 먼저 세우고 기다린다.
+            steps = [("own_still",)] + list(steps)
         self._job = {"id": cmd.get("id"), "op": op, "steps": steps, "i": 0, "cur": None, "stop": False,
                      "roller_after": roller_after, "queue_line": queue_line,
                      "item": self._item(cmd, place_name) if queue_line else None}
         return None
+
+    @staticmethod
+    def _job_progress(job):
+        off = 1 if job["steps"] and job["steps"][0][0] == "own_still" else 0
+        n = len(job["steps"]) - off
+        return {"id": job["id"], "op": job["op"], "step": max(1, min(job["i"] + 1 - off, n)), "steps": n}
 
     @staticmethod
     def _item(cmd, place_name):
@@ -764,6 +776,14 @@ class CellController:
             job["note"] = str(step[1])
             job["cur"] = {"kind": "done"}
             return None
+        if kind == "own_still":
+            # 돌던 속도는 버린다(작업이 끝나면 라인이 다시 정한다). 보낸 조각은 끝까지 가고, D축이 멈춰야 선 것이다.
+            self.value = 0
+            if not self._holds:
+                self._deferred = None
+            job["cur"] = {"kind": "own_still", "t0": now,
+                          "deadline": now + self._belt_left_sec() + OWN_STILL_WAIT_SEC}
+            return None
         st = self._fresh(now)
         if st is None:
             return "팔이 답하지 않아 다음 단계를 보내지 않았다"
@@ -840,6 +860,14 @@ class CellController:
             return True
         if kind == "sleep":
             return True if now - cur["t0"] >= cur["sec"] - EPS else None
+        if kind == "own_still":
+            # 보낸 벨트 이동(조각·거리 이동)이 다 끝났으면 된다. 원래 서 있었으면 바로 지나간다.
+            if (self.value == 0 and self._move_request is None and self._belt_end is None
+                    and not self._home_requested and self._fresh(now) is not None):
+                return True
+            if now > cur["deadline"]:
+                return "벨트가 서지 않아 팔을 움직이지 않았다"
+            return None
         if kind == "hold":
             if held.get(cur["line"]):
                 return True
@@ -858,8 +886,14 @@ class CellController:
             if late is not None and late["state"] in STOP_STATES:
                 # 일시 정지나 알람이다. 기한까지 기다리지 않고 그 상태를 이유로 바로 실패시킨다.
                 return "이동 중 %s 상태가 됐다: %s" % (late["state"], self._error_since(cur["mark"]))
-            if now > cur["deadline"]:
-                return "시간 안에 닿지 않았다"
+            # 시간으로 자르지 않는다. 롤러 쪽에서 바구니 쪽으로 크게 도는 이동은 명령한 속도보다 느려 "거리 ÷ 속도 + 5초"를
+            # 넘겨 실패했다(2026-12-15). 팔이 움직이는 동안은 기다리고, 멈춘 채 안 닿거나 답이 끊길 때만 실패시킨다.
+            seen = cur["t0"] if self._status is None else max(cur["t0"], self._status_at)
+            if now - seen > STALL_SEC:
+                return "팔이 %.0f초 동안 상태를 알리지 않았다" % STALL_SEC
+            still = max(cur["t0"], self._still_since if self._still_since is not None else cur["t0"])
+            if late is not None and self._belt_end is None and now - still > STALL_SEC:
+                return "팔이 %.0f초 동안 움직이지 않았다(목표에 닿지 않음): %s" % (STALL_SEC, self._error_since(cur["mark"]))
             return None
         if kind == "home":
             if late is not None and late["state"] == "Idle":

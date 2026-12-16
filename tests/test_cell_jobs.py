@@ -43,6 +43,25 @@ class PlanJobTest(unittest.TestCase):
             with self.assertRaises(cj.JobRejected):
                 cj.plan_job(cmd, HERE, dict(S, carry_mm=bad), poses, CALIB, "line1")
 
+    def test_carry_floor_for_every_part(self):
+        # 2026-12-15 현장: 패널(집기·놓기 50 안팎)을 + carry만큼만 들어 옮기다 롤러 위 원기둥(위 약 86)에 닿았다.
+        # carry_z_mm이 있으면 무엇을 들든 그 높이 아래로는 옮기지 않는다. 처음 carry만큼은 천천히, 나머지는 빠르게 든다.
+        poses = dict(POSES, poly_drop={"pose": dict(POSES["rework"]["pose"], x=160.0, z=49.6)})
+        cmd = {"op": "pick_place", "pick": {"x": 230.0, "y": 10.0, "z": 50.6}, "place": {"name": "poly_drop"}}
+        s = dict(S, safe_z_mm=74.9, carry_mm=20.0, carry_z_mm=130.0, travel_max_mm=130.0)
+        moves = [st for st in cj.plan_job(cmd, HERE, s, poses, CALIB, "line1") if st[0] == "move"]
+        z = [m[1]["z"] for m in moves]
+        self.assertEqual(z[3:], [50.6, 70.6, 130.0, 130.0, 69.6, 49.6, 74.9])
+        self.assertEqual((moves[4][1]["x"], moves[4][2]), (230.0, 600))    # 처음 20 mm는 천천히
+        self.assertEqual((moves[5][1]["x"], moves[5][2]), (230.0, 2000))   # 130까지는 빠르게, 집은 자리에서 곧게
+        # 원래 들기 높이가 더 높으면 그대로 쓴다
+        lowfloor = dict(s, carry_z_mm=60.0)
+        z2 = [st[1]["z"] for st in cj.plan_job(cmd, HERE, lowfloor, poses, CALIB, "line1") if st[0] == "move"]
+        self.assertEqual(z2[3:6], [50.6, 70.6, 70.6])
+        for bad in ("abc", 140.0):            # 숫자가 아니거나 조명 아래 상한(travel_max_mm)보다 높으면 받지 않는다
+            with self.assertRaises(cj.JobRejected):
+                cj.plan_job(cmd, HERE, dict(s, carry_z_mm=bad), poses, CALIB, "line1")
+
     def test_always_enters_from_above(self):
         # 안전 높이가 원기둥 꼭대기보다 낮아도(2026-12-10 arm2 74.9) 집는 자리에는 위에서 곧게 내려간다
         cmd = {"op": "pick_place", "pick": {"x": 230.0, "y": 10.0, "z": 76.0}, "place": {"name": "rework"}}

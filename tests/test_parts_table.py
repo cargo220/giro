@@ -92,6 +92,18 @@ class PartsTableTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 pt.set_spot(t2, *bad)
 
+    def test_judge_type_is_kept_and_shown(self):
+        # 노란 NG-M1을 색으로 종류를 고르면 M3 기준이 되어 불량을 놓쳤다(2026-12-15). 원기둥 색마다 판정 종류를 적는다.
+        t = pt.set_judge(self.table(), "6_fender", " M1 ")
+        self.assertEqual(t["parts"]["6_fender"]["judge_type"], "M1")
+        t2 = pt.learn(t, "6_fender", "RED", samples(FENDER, seed=9))    # 다시 가르쳐도 남는다
+        self.assertEqual(t2["parts"]["6_fender"]["judge_type"], "M1")
+        self.assertIn("판정 M1", pt.describe(t2))
+        self.assertNotIn("judge_type", pt.set_judge(t2, "6_fender", "none")["parts"]["6_fender"])
+        for bad in (("9_none", "M1"), ("6_fender", " ")):
+            with self.assertRaises(ValueError):
+                pt.set_judge(t2, *bad)
+
     def test_save_load(self):
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp) / "parts.json"

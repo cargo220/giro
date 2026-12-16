@@ -19,6 +19,7 @@
 #   python3 parts_table.py look 4_tank 빨강 H 모양    # 그 종류의 생김새를 적는다
 #   python3 parts_table.py pick 5_rear pick_4_tank     # 집는 자세를 다른 종류와 같이 쓴다(집는 점이 같은 자리일 때)
 #   python3 parts_table.py place 5_rear poly_drop_2    # 놓을 자리를 바꾼다
+#   python3 parts_table.py judge cyl_yellow M1         # 롤러에 올린 이 원기둥을 M1 기준으로 판정한다(없으면 색으로 고름)
 
 import json
 import math
@@ -73,8 +74,9 @@ def learn(table, kind, color, shapes, pick=None, place=None):
         "samples": len(shapes),
         "time": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
     }
-    if old.get("look"):
-        entry["look"] = old["look"]
+    for keep in ("look", "judge_type"):
+        if old.get(keep):
+            entry[keep] = old[keep]
     out = json.loads(json.dumps(table))
     out.setdefault("parts", {})[kind] = entry
     return out
@@ -103,6 +105,23 @@ def set_spot(table, kind, which, spot):
         raise ValueError("자리 이름이 비었다")
     out = json.loads(json.dumps(table))
     out["parts"][kind][which] = spot.strip()
+    return out
+
+
+def set_judge(table, kind, judge_type):
+    """롤러에 올린 이 종류의 원기둥을 판정할 종류(cylinder_judge의 M1·M2·M3)를 적은 새 표. "none"이면 지운다.
+    없으면 판정이 원기둥 색으로 종류를 고르는데, 노란 NG-M1은 색이 M3(빨강)에 가까워 M3 기준으로 보고 불량을 놓쳤다
+    (2026-12-15). 다시 가르쳐도 남는다."""
+    if kind not in table.get("parts", {}):
+        raise ValueError("%s는 아직 가르치지 않았다(arm_cmd.py <팔> learn %s 먼저)" % (kind, kind))
+    judge_type = (judge_type or "").strip()
+    if not judge_type:
+        raise ValueError("판정 종류가 비었다(M1·M2·M3, 지우려면 none)")
+    out = json.loads(json.dumps(table))
+    if judge_type.lower() == "none":
+        out["parts"][kind].pop("judge_type", None)
+    else:
+        out["parts"][kind]["judge_type"] = judge_type
     return out
 
 
@@ -149,6 +168,7 @@ def describe(table):
             k, e.get("color") or "-", e.get("pick"), e.get("place"),
             *("%.0f" % sh[f][0] if f in sh else "-" for f in ("w", "h", "px")),
             "%.2f" % sh["sol"][0] if "sol" in sh else "-", e.get("samples"), e.get("time"))
+            + ("  판정 %s" % e["judge_type"] if e.get("judge_type") else "")
             + ("  생김새: %s" % e["look"] if e.get("look") else ""))
     return "\n".join(lines) if lines else "가르친 종류가 없다(config/parts.json)"
 
@@ -182,7 +202,17 @@ def main(argv=None):
         except Exception:
             pass
         return 0
-    print("쓰는 법: parts_table.py [look <종류> <생김새…> | pick <종류> <자리> | place <종류> <자리>]")
+    if argv[0] == "judge" and len(argv) == 3:
+        try:
+            table = set_judge(load(), argv[1], argv[2])
+        except ValueError as e:
+            print(e)
+            return 1
+        save(table)
+        print(describe({"parts": {argv[1]: table["parts"][argv[1]]}}))
+        return 0
+    print("쓰는 법: parts_table.py [look <종류> <생김새…> | pick <종류> <자리> | place <종류> <자리> | "
+          "judge <종류> <M1|M2|M3|none>]")
     return 1
 
 

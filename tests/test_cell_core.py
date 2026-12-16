@@ -52,16 +52,29 @@ class CellCoreTest(unittest.TestCase):
         self.assertEqual(ctrl.pop_done(), [{"id": "a", "op": "pick_place", "ok": True, "reason": ""}])
         self.assertEqual(ser.pump, 0)
 
-    def test_pump_waits_for_arrival_while_belt_runs(self):
+    def test_arm_waits_for_own_belt_to_stop(self):
+        # 2026-12-15 현장: 롤러 검사(벨트가 M21 D 조각으로 도는 중)가 끝나자 sort loop가 롤러 → basket_cyl을 시켰다.
+        # 라인은 arm_busy를 보고 0.15초 뒤에야 벨트를 세웠고, 그 사이 보낸 팔 이동(M20)을 컨트롤러가 하지 않아
+        # "목표에 닿지 않았다: Info,M20: Cartesian mode start.."로 실패했다. 팔 이동은 자기 벨트가 선 뒤에만 보낸다.
         ctrl, ser, clock = self.ctrl, self.ser, self.clock
         run(ctrl, clock, 0.2); ctrl.speed(40); run(ctrl, clock, 0.5)       # 벨트가 도는 중
         self.assertIsNone(ctrl.submit({"id": "p", "op": "pick_place", "pick": dict(PICK),
                                        "place": {"name": "rework"}}))      # 벨트가 돌아도 받는다
         run(ctrl, clock, 20.0)
+        sent = [c for c, _ in ser.history]
+        first_arm = next(i for i, c in enumerate(sent) if c.startswith("M20 "))
+        self.assertFalse(any(c.startswith("M21 G91 G01 D") for c in sent[first_arm:]))   # 팔이 일하는 동안 벨트 조각 없음
         pose_at_pump = next(p for c, p in ser.history if c == "M3 S1000")
         self.assertAlmostEqual(pose_at_pump["z"], 55.0, places=1)         # pick 높이에 도착한 뒤에만 흡착
         self.assertTrue(ctrl.pop_done()[0]["ok"])
-        self.assertTrue(any(c.startswith("M21 G91 G01 D") for c, _ in ser.history[-20:]))  # 벨트는 계속 돈다
+        self.assertEqual(ctrl.value, 0)                                   # 다시 돌리기는 라인이 정한다
+
+    def test_arm_starts_at_once_when_belt_is_still(self):
+        ctrl, ser, clock = self.ctrl, self.ser, self.clock
+        run(ctrl, clock, 0.5)
+        self.assertIsNone(ctrl.submit({"id": "m", "op": "move", "name": "rework"}))
+        run(ctrl, clock, 0.1)
+        self.assertTrue(any(c.startswith("M20 ") for c in ser.log))
 
     def test_second_job_rejected_while_busy(self):
         ctrl, ser, clock = self.ctrl, self.ser, self.clock
@@ -111,6 +124,17 @@ class CellCoreTest(unittest.TestCase):
         self.assertEqual(sum(c.startswith("M20 G90") for c in ser.log), 1)
         done = {d["id"]: d for d in ctrl.pop_done()}
         self.assertEqual((done["1"]["ok"], done["1"]["reason"]), (False, "멈춤")); self.assertTrue(done["s"]["ok"])
+
+    def test_broken_status_line_keeps_controller(self):
+        # 2026-12-15 현장: 깨진 상태 줄 하나로 "내부 오류로 포트를 놓는다"(float) → Disconnected가 됐다. 그 줄만 버린다
+        ctrl, ser, clock = self.ctrl, self.ser, self.clock
+        run(ctrl, clock, 0.2)
+        ser._reply("<Idle,Angle(ABCDXYZ):0.000,0.000,0.000,674.4.18,0.000,0.000,0.000,"
+                   "Cartesian coordinate(XYZ RxRyRz):198.670,0.000,230.720,0.000,0.000,0.000,Pump PWM:0,Valve PWM:0>")
+        run(ctrl, clock, 0.2)
+        self.assertNotEqual(ctrl.arm_state()["state"], "Disconnected")
+        self.assertIsNone(ctrl.submit({"id": "j", "op": "jog", "dx": 5.0})); run(ctrl, clock, 2.0)
+        self.assertTrue(ctrl.pop_done()[0]["ok"])
 
     def test_no_status_rejects_job(self):
         ctrl, ser, clock = self.ctrl, self.ser, self.clock
@@ -225,10 +249,29 @@ class CellCoreTest(unittest.TestCase):
         run(ctrl, clock, 0.2)
         ctrl.submit({"id": "t", "op": "jog", "dx": 5.0}); run(ctrl, clock, 0.05)
         ser.silent = True                                        # 보낸 뒤로 상태 줄이 끊긴다
-        run(ctrl, clock, 4.0)
-        self.assertEqual(ctrl.pop_done(), [])                    # 예상 시간 + 5초 전에는 기다린다
+        run(ctrl, clock, 9.0)
+        self.assertEqual(ctrl.pop_done(), [])                    # 시간으로 자르지 않는다(2026-12-15 Lee)
         run(ctrl, clock, 2.0)
-        self.assertIn("시간 안에", ctrl.pop_done()[0]["reason"])
+        self.assertIn("상태를 알리지 않았다", ctrl.pop_done()[0]["reason"])   # 10초 넘게 답이 없으면 실패
+
+    def test_slow_move_has_no_time_limit(self):
+        # 2026-12-15 현장: 롤러 쪽에서 바구니 쪽으로 크게 도는 긴 이동이 "거리 ÷ 속도 + 5초"를 넘겨 실패했다.
+        # 팔이 움직이는 동안은 기다린다.
+        ctrl, ser, clock = self.ctrl, self.ser, self.clock
+        run(ctrl, clock, 0.2)
+        with mock.patch("cell_core.TIMEOUT_MARGIN_SEC", -100.0):       # 예전 기한이면 바로 실패했을 이동
+            ctrl.submit({"id": "s", "op": "jog", "dx": 30.0}); run(ctrl, clock, 5.0)
+        self.assertEqual(ctrl.pop_done(), [{"id": "s", "op": "jog", "ok": True, "reason": ""}])
+
+    def test_arm_that_stops_moving_fails(self):
+        ctrl, ser, clock = self.ctrl, self.ser, self.clock
+        run(ctrl, clock, 0.2)
+        ctrl.submit({"id": "f", "op": "jog", "dx": 30.0}); run(ctrl, clock, 0.05)
+        ser.freeze("Run")                                        # Run이라고 답하지만 팔이 서 버렸다
+        run(ctrl, clock, 9.0)
+        self.assertEqual(ctrl.pop_done(), [])
+        run(ctrl, clock, 2.0)
+        self.assertIn("움직이지 않았다", ctrl.pop_done()[0]["reason"])
 
     def test_blocked_state_mid_job_sends_no_step(self):
         ctrl, ser, clock = self.ctrl, self.ser, self.clock
@@ -267,11 +310,16 @@ class CellCoreTest(unittest.TestCase):
         ctrl.request_hold = lambda line, holder, on: calls.append((clock(), line, on))
         ctrl.foreign_held = lambda line, holder: True
         ctrl.load_poses = lambda: POSES_FOREIGN
-        ctrl._belt_left_sec = lambda: 0.0      # 기한에서 벨트 시간을 일부러 빼, 팔 이동이 줄에 남은 채 실패하게 한다
-        run(ctrl, clock, 0.2); ctrl.move(300.0); run(ctrl, clock, 0.2)
-        ctrl.submit(dict(PLACE_FOREIGN, id="h")); run(ctrl, clock, 8.0)
-        self.assertIn("시간 안에", ctrl.pop_done()[0]["reason"])
-        self.assertEqual([q["kind"] for q in ser._queue], ["belt", "arm"])   # 팔 이동이 아직 줄에 있다
+        run(ctrl, clock, 0.2)
+        with mock.patch("cell_core.STALL_SEC", -1.0):          # 팔이 가는 중인데 멈춘 것으로 보고 실패하게 한다
+            ctrl.submit(dict(PLACE_FOREIGN, id="h"))
+            done = []
+            while not done and clock() < 5.0:
+                run(ctrl, clock, TICK)
+                done = ctrl.pop_done()
+        self.assertFalse(done[0]["ok"])
+        self.assertEqual([q["kind"] for q in ser._queue], ["arm"])          # 팔 이동이 아직 줄에 있다
+        failed_at = clock()
         moved_at = None
         while clock() < 25.0:
             run(ctrl, clock, TICK)
@@ -281,8 +329,8 @@ class CellCoreTest(unittest.TestCase):
         self.assertIsNotNone(moved_at)
         self.assertEqual(len(releases), 1)
         self.assertGreaterEqual(releases[0], moved_at + 1.5 - 1e-6)   # 팔이 다 움직이고 1.5초 그대로인 뒤에 놓는다
-        renew = [t for t, line, on in calls if on and 6.0 < t < moved_at]
-        self.assertGreaterEqual(len(renew), int((moved_at - 6.0) / 0.5) - 1)   # 그동안 0.5초마다 잡기를 이었다
+        renew = [t for t, line, on in calls if on and failed_at < t < releases[0]]
+        self.assertGreaterEqual(len(renew), int((releases[0] - failed_at) / 0.5) - 1)   # 그동안 0.5초마다 잡기를 이었다
 
     def test_bad_step_fails_only_that_job(self):
         ctrl, ser, clock = self.ctrl, self.ser, self.clock
@@ -290,13 +338,14 @@ class CellCoreTest(unittest.TestCase):
         bad = [("move", {"x": 200.0, "y": 0.0, "z": 150.0}, 2000)]           # a b c가 빠진 단계
         with mock.patch("cell_core.cell_jobs.plan_job", return_value=bad):
             self.assertIsNone(ctrl.submit({"id": "x", "op": "move", "name": "rework"}))
-        run(ctrl, clock, 0.3)
+        run(ctrl, clock, 3.0)                                                # 벨트가 서기를 기다린 뒤 그 단계에서
         done = ctrl.pop_done()
         self.assertFalse(done[0]["ok"]); self.assertIn("KeyError", done[0]["reason"])
         self.assertFalse(any(c.startswith("M20") for c in ser.log))
         self.assertNotEqual(ctrl.arm_state()["state"], "Disconnected")
+        ctrl.speed(40)                                                       # 라인이 다시 돌리면 돈다
         n = sum(c.startswith("M21") for c in ser.log); run(ctrl, clock, 0.5)
-        self.assertGreater(sum(c.startswith("M21") for c in ser.log), n)   # 벨트는 계속 돈다
+        self.assertGreater(sum(c.startswith("M21") for c in ser.log), n)
         self.assertIsNone(ctrl.submit({"id": "j", "op": "jog", "dx": 5.0}))
 
     def test_arm_state_shape(self):
