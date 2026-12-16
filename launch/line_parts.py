@@ -11,6 +11,7 @@ import mirobot  # noqa: E402
 
 # block 다섯 색 블럭, obj 벨트보다 밝은 물건, color 벨트 색에서 벗어난 빨강·파랑·초록·노랑 부품(보라 없음)
 CAMERA_SCRIPTS = {"block": "camera-ros.py", "obj": "camera-obj.py", "color": "camera-color.py"}
+LIVE_KEEP = 5            # line2 판정용 앞뒤 촬영 폴더(state/panel_live)를 이만큼만 남긴다
 # describe()가 받는 opts 키. 런치 인자 이름과 같다.
 OPT_KEYS = ("belt_mode", "belt_port", "address", "pause_sec", "auto", "camera", "cam_port",
             "image_view", "arms", "detect", "inspect")
@@ -87,10 +88,15 @@ def describe(line_name, opts, devices_cfg=None, arms_cfg=None):
         nodes.append({"name": "inspect_record_" + line_name, "script": "inspect_record.py", "namespace": ns,
                       "params": [], "extra": extra, "ros": False})
     elif opts.get("inspect", "false") == "true" and opts["camera"] == "true" and settings.get("sweep_inspect") == "true":
-        # 앞뒤 촬영(line2 패널). 같은 사진 도구를 dataset/sweep에 띄운다. 벨트가 천천히 앞뒤로 가니 1 mm마다 한 장
+        # 앞뒤 촬영(line2 패널). 같은 사진 도구를 띄운다. 벨트가 천천히 앞뒤로 가니 1 mm마다 한 장.
+        # 평소(sweep_save 없음·false)는 판정용으로 state/panel_live에 찍고 가장 최근 LIVE_KEEP개만 남긴다(사진을 모으지 않음,
+        # 2026-12-16 Lee). sweep_save: true면 예전처럼 dataset/sweep에 모은다(판정 자료 더 찍기).
+        if settings.get("sweep_save") == "true":
+            out = ["--out", str(ROOT / "dataset" / "sweep")]
+        else:
+            out = ["--out", str(ROOT / "state" / "panel_live"), "--keep", str(LIVE_KEEP)]
         nodes.append({"name": "inspect_record_" + line_name, "script": "inspect_record.py", "namespace": ns,
-                      "params": [], "extra": ["--line", line_name, "--out", str(ROOT / "dataset" / "sweep"),
-                                              "--step-mm", "1.0"], "ros": False})
+                      "params": [], "extra": ["--line", line_name] + out + ["--step-mm", "1.0"], "ros": False})
     return nodes
 
 

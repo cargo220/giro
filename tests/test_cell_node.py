@@ -196,7 +196,7 @@ class CellNodeTest(unittest.TestCase):
         node.request_hold("line9", "arm1", True)
         self.assertFalse(node.foreign_held("line9", "arm1"))     # 새 잡기는 그 뒤에 받은 상태만 믿는다
 
-    def test_place_on_other_controllers_belt_stops_it_first(self):
+    def test_place_on_other_controllers_belt_stops_it_while_placing(self):
         self.pub("/line2/conveyor/speed", Int32, 40)
         wait(lambda: self.ser2.d > 2.0)
         t0 = time.time()
@@ -207,9 +207,15 @@ class CellNodeTest(unittest.TestCase):
         moved_at = self.ser1.times[idx]
         d_at_move = [d for t, d in self.ser2.samples if t <= moved_at][-1]
         time.sleep(0.5)
-        self.assertAlmostEqual(self.ser2.d, d_at_move, places=2)
+        # 2026-12-16: 남의 벨트 위에 놓기만 하면 놓는 자리 위에 올 때까지는 그 벨트를 세우지 않는다
+        self.assertGreater(self.ser2.d, d_at_move)
         done = self.json_for("/arm1/done", lambda d: d["id"] == "p", t0, timeout=20.0)
         self.assertTrue(done["ok"], done)
+        blow = next(i for i, c in enumerate(self.ser1.log) if c == "M3 S500")
+        t_blow = self.ser1.times[blow]
+        ds = [d for t, d in self.ser2.samples if t_blow - 0.3 <= t <= t_blow + 0.3]
+        self.assertTrue(ds)
+        self.assertAlmostEqual(max(ds), min(ds), places=2)              # 불어서 놓는 동안에는 서 있다
         self.assertEqual((self.ser1.pose["x"], self.ser1.pose["z"]), (170.0, 150.0))   # 놓고 안전 높이로 올라왔다
         d_done = self.ser2.d
         time.sleep(1.0)

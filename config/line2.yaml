@@ -14,7 +14,10 @@ line_controller:
     feed_speed: 30          # 공급 속도 0~100. 30이면 12 mm/s
     # 앞뒤 촬영(패널 불량 사진, line_controller_node.py 머리 주석, 2026-12-15 Lee): 정렬 뒤 벨트를 앞뒤로 움직여 링 반사 띠가
     # 패널 전체를 지나가게 한다. 셀을 inspect:=true로 띄우면 dataset/sweep/<시각>/에 사진이 쌓인다.
-    sweep_inspect: true       # 2026-12-16 Lee: 정상품 사진을 더 찍으려고 다시 켬
+    # 2026-12-16 Lee: 사진은 모으지 않고 판정만 한다. 셀을 inspect:=true로 띄우면 판정용 사진을 state/panel_live에 찍고
+    # (가장 최근 5개만 남김) sort loop의 line2가 panel_judge로 판정해 불량·모름은 basket_ng, 정상은 basket_poly에 놓는다.
+    sweep_inspect: true
+    sweep_save: false         # true면 예전처럼 dataset/sweep에 모은다(판정 자료 더 찍기). 셀을 다시 띄워야 바뀐다
     sweep_ring_px: 30.0     # 링 반사 띠의 벨트 방향(x) 폭 px. 아직 재지 않은 값이라 패널 하나로 화면을 보고 맞춘다
     sweep_len_px: 80.0      # 패널 길이를 못 잴 때 쓰는 값 px
     sweep_margin_mm: 5.0    # 한쪽 거리에 더하는 여유

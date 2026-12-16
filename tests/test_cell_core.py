@@ -21,8 +21,9 @@ def run(ctrl, clock, sec):
 
 PICK = {"x": 230.0, "y": 10.0, "z": 55.0}
 POSES_FOREIGN = dict(POSES, poly_drop={"pose": POSES["rework"]["pose"], "belt": "line2"})
-# 남의 벨트를 잡는 작업. move는 남의 벨트 위 자리로 내려가지 않아 잡지 않으니 pick_place로 시험한다.
-PLACE_FOREIGN = {"op": "pick_place", "pick": {"name": "rework"}, "place": {"name": "poly_drop"}}
+# 처음부터 남의 벨트를 잡는 작업: 남의 벨트 위 자리에서 집는다. move는 남의 벨트 위 자리로 내려가지 않아 잡지 않고,
+# 남의 벨트 위에 놓기만 하는 작업은 놓는 자리 위에 와서야 잡으니(2026-12-16) 잡기 이어 가기 시험은 이것으로 한다.
+PLACE_FOREIGN = {"op": "pick_place", "pick": {"name": "poly_drop"}, "place": {"name": "rework"}}
 
 
 class CellCoreTest(unittest.TestCase):
@@ -302,6 +303,25 @@ class CellCoreTest(unittest.TestCase):
         run(ctrl, clock, 15.0)
         self.assertEqual(ctrl.pop_done(), [{"id": "j", "op": "jog", "ok": True, "reason": ""}])
         self.assertAlmostEqual(ser.pose["x"], 198.67 + 5.0, places=2)
+
+    def test_place_on_foreign_belt_holds_only_while_placing(self):
+        # 2026-12-16 Lee: arm2가 line1에서 일하는 내내 line2가 섰다. 놓는 자리 위에 와서 잡고, 놓고 올라오면 푼다
+        ctrl, ser, clock = self.ctrl, self.ser, self.clock
+        calls = []
+        ctrl.request_hold = lambda line, holder, on: calls.append((clock(), on, len(ser.history)))
+        ctrl.foreign_held = lambda line, holder: True
+        ctrl.load_poses = lambda: POSES_FOREIGN
+        run(ctrl, clock, 0.2)
+        self.assertIsNone(ctrl.submit({"id": "p", "op": "pick_place", "pick": {"name": "rework"},
+                                       "place": {"name": "poly_drop"}}))
+        run(ctrl, clock, 30.0)
+        self.assertTrue(ctrl.pop_done()[0]["ok"])
+        sent = [c for c, _ in ser.history]
+        first_on = min(n for _, on, n in calls if on)
+        off = [n for _, on, n in calls if not on]
+        self.assertIn("M3 S1000", sent[:first_on])                     # 집은 뒤에야 잡는다
+        self.assertEqual(len(off), 1)
+        self.assertIn("M3 S500", sent[:off[0]])                        # 불어서 놓은 뒤에 푼다
 
     def test_failed_foreign_job_keeps_hold_while_arm_move_queued(self):
         ctrl, ser, clock = self.ctrl, self.ser, self.clock

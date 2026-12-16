@@ -769,6 +769,12 @@ class CellController:
             calls.append((step[1], self.arm, True))
             job["cur"] = {"kind": "hold", "line": step[1], "t0": now}
             return None
+        if kind == "release":
+            # 남의 벨트 위에 놓고 올라왔다. 작업 끝까지 기다리지 않고 그 벨트를 바로 놓아 준다(2026-12-16)
+            if self._foreign.pop(step[1], None) is not None:
+                calls.append((step[1], self.arm, False))
+            job["cur"] = {"kind": "done"}
+            return None
         if kind == "sleep":
             job["cur"] = {"kind": "sleep", "t0": now, "sec": float(step[1])}
             return None

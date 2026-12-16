@@ -110,11 +110,13 @@ def _saved(poses, name, missing):
 
 # 저장한 자리를 옮겨 잡는 최대 거리(mm). 카메라가 본 부품이 기준 자리에서 조금 비켜 있을 때만 쓴다.
 MAX_OFFSET_MM = 10.0
+MAX_RAISE_MM = 150.0           # 저장한 자리를 높여 놓는 최대 높이(dz, 바구니에 쌓기)
 
 
 def _spot(spec, status, s, poses, calib, label):
     """pick·place 한 곳을 (pose, belt)로 푼다. 좌표는 보정 범위 안이어야 한다.
-    저장한 자리에 "offset": {"x", "y"}(mm)가 있으면 그만큼 옮긴 자리다(MAX_OFFSET_MM 안, 높이·A B C는 그대로)."""
+    저장한 자리에 "offset": {"x", "y"}(mm)가 있으면 그만큼 옮긴 자리다(MAX_OFFSET_MM 안, 높이·A B C는 그대로).
+    "dz"(mm)가 있으면 그만큼 높인 자리다(0~MAX_RAISE_MM)."""
     if "name" in spec:
         pose, belt = _saved(poses, spec["name"], "%s 자리 '%s'가 저장돼 있지 않다" % (label, spec["name"]))
         off = spec.get("offset")
@@ -126,6 +128,13 @@ def _spot(spec, status, s, poses, calib, label):
                 raise JobRejected("%s 자리 '%s'를 %.1f mm 옮겨 잡으라 했다. %.0f mm보다 멀면 옮겨 잡지 않는다"
                                   % (label, spec["name"], math.hypot(dx, dy), MAX_OFFSET_MM))
             pose = dict(pose, x=pose["x"] + dx, y=pose["y"] + dy)
+        dz = spec.get("dz")
+        if dz is not None:
+            # 저장한 자리보다 dz(mm)만큼 높은 곳. 바구니에 패널을 쌓을 때 놓을 때마다 높인다(2026-12-16 arm1)
+            dz = _num(dz, "%s dz" % label)
+            if not 0.0 <= dz <= MAX_RAISE_MM:
+                raise JobRejected("%s 자리 '%s'를 %.1f mm 높이라 했다. 0~%.0f mm만 받는다" % (label, spec["name"], dz, MAX_RAISE_MM))
+            pose = dict(pose, z=pose["z"] + dz)
         return pose, belt if belt is not None else spec.get("belt")
     x, y, z = (_num(spec[k], "%s %s" % (label, k)) for k in ("x", "y", "z"))
     if calib is None:
@@ -227,7 +236,10 @@ def _plan_pick_place(cmd, status, s, poses, calib, own_line):
             raise JobRejected("config/arms.json의 carry_z_mm %.1f이 위 조명 아래 상한 travel_max_mm %.1f보다 높다"
                               % (floor, cap))
     now = status["pose"]
-    steps = _holds([pick_belt, place_belt], own_line)
+    # 남의 벨트에서 집으면 처음부터 잡는다. 남의 벨트 위에 놓기만 하면 놓는 자리 위에 온 뒤에만 잡고, 놓고 올라오면
+    # 바로 푼다(2026-12-16 Lee: arm2가 line1에서 집고 옮기는 내내 line2가 서 있었다).
+    steps = _holds([pick_belt], own_line)
+    late = [h for h in _holds([place_belt], own_line) if h not in steps]
     last = [None]
 
     def move(pose, feed):
@@ -258,12 +270,14 @@ def _plan_pick_place(cmd, status, s, poses, calib, own_line):
         travel = floor
         move(dict(pick, z=travel), fast)
     move(dict(place, z=travel), fast)
+    steps += late
     # 놓기: 놓는 자리 위에서 접근 높이까지 빠르게, 놓는 높이까지 천천히 곧게 내려간다.
     if travel > place["z"] + up:
         move(dict(place, z=place["z"] + up), fast)
     move(dict(place), slow)
     steps += [("pump", "blow"), ("sleep", BLOW_SEC), ("pump", "off")]
     move(dict(place, z=max(safe, place["z"] + up)), fast)
+    steps += [("release", line) for _, line in late]
     return steps
 
 

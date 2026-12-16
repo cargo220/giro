@@ -86,7 +86,7 @@ class InspectRecordTest(unittest.TestCase):
             self.assertNotIn("inspect_record_line2", names("line2", dict(OPTS, inspect="true"), dev))
             self.assertEqual(line_parts.inspect_lines(["line1", "line2"], dev), ["line1"])
 
-    def test_sweep_line_gets_recorder_in_sweep_folder(self):
+    def test_sweep_line_gets_recorder(self):
         import tempfile
         with tempfile.TemporaryDirectory() as d:
             sweep = Path(d) / "sweep.yaml"
@@ -95,8 +95,15 @@ class InspectRecordTest(unittest.TestCase):
             nodes = {n["name"]: n for n in line_parts.describe("line2", dict(OPTS, inspect="true"), dev, ARMS)}
             rec = nodes["inspect_record_line2"]
             self.assertEqual(rec["extra"][:2], ["--line", "line2"])
-            self.assertTrue(rec["extra"][rec["extra"].index("--out") + 1].endswith("dataset/sweep"))
+            # 2026-12-16 Lee: 평소에는 사진을 모으지 않는다. 판정용 폴더에 찍고 가장 최근 몇 개만 남긴다
+            self.assertTrue(rec["extra"][rec["extra"].index("--out") + 1].endswith("state/panel_live"))
+            self.assertEqual(rec["extra"][rec["extra"].index("--keep") + 1], str(line_parts.LIVE_KEEP))
             self.assertNotIn("--rev-mm", rec["extra"])
+            sweep.write_text("line_controller:\n  ros__parameters:\n    sweep_inspect: true\n    sweep_save: true\n")
+            nodes = {n["name"]: n for n in line_parts.describe("line2", dict(OPTS, inspect="true"), dev, ARMS)}
+            rec = nodes["inspect_record_line2"]
+            self.assertTrue(rec["extra"][rec["extra"].index("--out") + 1].endswith("dataset/sweep"))   # 자료 더 찍기
+            self.assertNotIn("--keep", rec["extra"])
             self.assertEqual(line_parts.inspect_lines(["line1", "line2"], dev), ["line1", "line2"])
             self.assertNotIn("inspect_record_line2",
                              {n["name"] for n in line_parts.describe("line2", OPTS, dev, ARMS)})   # inspect:=false

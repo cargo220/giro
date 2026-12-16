@@ -46,6 +46,19 @@ class InspectRecorderTest(unittest.TestCase):
         self.assertNotEqual(r.run_dir, first)
         self.assertEqual(Path(self.saved[-1]).name, "frame-0001.png")
 
+    def test_keep_prunes_old_folders(self):
+        # line2 판정용(state/panel_live): 사진을 모으지 않고 가장 최근 keep개 폴더만 남긴다(2026-12-16 Lee)
+        other = Path(self.tmp.name) / "notes"
+        other.mkdir()                                                           # 이 도구가 만들지 않은 폴더는 둔다
+        r = InspectRecorder(self.tmp.name, lambda path, img: None, step_mm=1.0, clock=lambda: self.t[0], keep=2)
+        made = []
+        for run in range(4):
+            r.on_frame("img", 0.0, dict(BUSY, run=run), False)
+            made.append(r.run_dir)
+            self.t[0] += 60
+        left = sorted(p.name for p in Path(self.tmp.name).iterdir())
+        self.assertEqual(left, sorted([made[2].name, made[3].name, "notes"]))
+
     def test_status_counts_photo_angles(self):
         r = self.rec
         self.assertEqual(r.status()["run"], None)

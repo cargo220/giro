@@ -322,7 +322,7 @@ def parse(argv):
     ap.add_argument("--part", default="", help="부품 이름. 그 부품의 보정 파일과 집는 높이를 쓴다(기본은 부품 구분 없음)")
     ap.add_argument("words", nargs="+",
                     help="pick <자리|블럭|물건> place <자리> | pick-z | tag <자리> <라인|none> | ref <자리> [허용px|none]"
-                         " | roller [full|empty] | learn <종류> [장수] | sort [loop]")
+                         " | roller [full|empty] | learn <종류> [장수] | sort [loop [nojudge] [noline2]]")
     return ap.parse_args(argv)
 
 
@@ -414,10 +414,10 @@ def cmd_sort(args, cfg):
     import arm_teleop
     import parts_table
     import part_shapes
-    if args.words in (["sort", "loop"], ["sort", "loop", "nojudge"]):
+    if args.words[:2] == ["sort", "loop"] and set(args.words[2:]) <= {"nojudge", "noline2"}:
         return cmd_sort_loop(args, cfg)
     if len(args.words) != 1:
-        print("쓰는 법: arm_cmd.py <팔> sort [loop [nojudge]]")
+        print("쓰는 법: arm_cmd.py <팔> sort [loop [nojudge] [noline2]]")
         return 1
     got, many = read_shapes(args, cfg, 10, timeout=5.0)
     if got is None:
@@ -428,6 +428,9 @@ def cmd_sort(args, cfg):
         return 1
     name = majority([g[0] for g in got])
     shape = {k: m for k, (m, _sd) in part_shapes.summarize([g[3] for g in got]).items()}
+    if not shape:
+        print(NO_SHAPE)
+        return 1
     table = parts_table.load()
     kind, why, ranked = parts_table.classify(table, name, shape)
     print("구별: 카메라 이름 %s, 가까운 종류 %s" % (name, ", ".join("%s %.1f" % (k, d) for d, k in ranked[:3]) or "-"))
@@ -464,11 +467,19 @@ def cmd_sort(args, cfg):
 #   - 부품이 서 있지 않을 때도, 롤러 검사가 끝났으면 롤러 원기둥을 판정해 옮긴다.
 #   - 종류를 모르면 집지 않고 알린 뒤 그 부품이 치워지기를 기다린다. 작업이 실패하면 멈춘다(사람이 본다).
 #   python3 arm_cmd.py arm2 sort loop nojudge     # 판정하지 않고 검사를 마친 원기둥을 모두 바구니로(예전 방식)
+#   python3 arm_cmd.py arm2 sort loop noline2     # line2(arm1)는 돌리지 않는다. 없으면 line2 노드가 떠 있을 때 같이 돌린다:
+#                                                 #   앞뒤 촬영을 마친 패널이 서면 그 사진으로 판정해(panel_judge, models/panel_judge.json)
+#                                                 #   순서 기록 맨 앞 종류의 자세로 집어 정상은 basket_poly, 불량·모름은 basket_ng로.
+#                                                 #   U처럼 기준값이 없는 모양과 nojudge면 basket_poly로
 PARK_SPOT = "park"              # 롤러에 올린 뒤 팔을 치울 자리(카메라가 롤러를 보게)
 CYL_BASKET = "basket_cyl"       # 정상 원기둥을 넣을 바구니 자리
 CYL_NG = "basket_ng"            # 불량(다시 봐도 모름 포함) 원기둥을 놓을 자리
 RELOOK_MAX = 1                  # 판정이 모름이면 한 바퀴 더 보는 횟수
 VERDICT_WORD = {"ok": "정상", "ng": "불량", "unknown": "모름", None: "판정 없음"}
+
+
+NO_SHAPE = ("카메라 줄에 모양 값이 없다. 셀이 색 찾기로 뜨지 않았다(블럭 찾기 camera-ros.py). "
+            "셀을 detect:=color로 다시 띄운다")
 
 
 def part_item(kind, entry, seen=None):
@@ -549,6 +560,161 @@ def set_line_auto(publish, read_state, on, wait=3.0, clock=time.monotonic, sleep
             return True
         if clock() >= end:
             return False
+
+
+PANEL_LINE = "line2"             # arm2가 패널을 놓는 벨트(poly_drop)
+PANEL_BASKET = "basket_poly"    # line2 팔(arm1)이 정상(또는 판정하지 않은) 패널을 넣는 바구니
+PANEL_NG = "basket_ng"          # 불량·모름 패널을 넣는 arm1 자리(panel_judge, 2026-12-16 Lee). 모름도 사람이 다시 보게 여기로
+BASKET_STEP_MM = 20.0           # 바구니에 놓을 때마다 놓는 높이를 이만큼 올린다(패널이 쌓인다, 2026-12-16 Lee)
+BASKET_SLOTS = 5                # 이만큼 놓은 뒤에는 처음 높이로 돌아간다(그 전에 바구니를 비운다)
+
+
+def panel_pick(item, poses):
+    """line2 팔이 순서 기록 한 줄(item)의 부품을 집을 자세. pick_<모양 종류>(parts_table.family), 없으면 arm2가 쓴 자세
+    이름(item의 pick), 그것도 그 팔에 없으면 None."""
+    import parts_table
+    if not item:
+        return None
+    for name in ("pick_%s" % parts_table.family(item.get("kind") or ""), item.get("pick")):
+        if name and name in poses:
+            return name
+    return None
+
+
+class PanelLoop:
+    """line2(arm1) 한 바퀴씩(step). 앞뒤 촬영을 마친 패널이 서면(hold) 순서 기록 맨 앞이 그 부품이라고 보고, 그 종류의
+    집는 자세로 집어 바구니에 놓은 뒤 순서 기록에서 꺼낸다(2026-12-16 Lee: sort loop에 line2를 묶는다).
+    judge(item)가 있으면 집기 전에 앞뒤 촬영 사진으로 판정해(panel_judge) 불량·모름은 ng_basket, 정상·판정 안 함은
+    basket에 놓는다. judge가 None을 내면(사진 도구가 없어 판정할 수 없음) basket에 놓고 알린다.
+    ROS·팔·파일은 넘겨받은 함수로만 만진다."""
+
+    def __init__(self, read_state, queue_front, queue_pop, run_job, load_poses, arm_state,
+                 say=print, sleep=time.sleep, clock=time.monotonic, basket=PANEL_BASKET,
+                 step_mm=BASKET_STEP_MM, slots=BASKET_SLOTS, set_auto=None, judge=None, ng_basket=PANEL_NG):
+        self.read_state, self.queue_front, self.queue_pop = read_state, queue_front, queue_pop
+        self.run_job, self.load_poses, self.arm_state = run_job, load_poses, arm_state
+        self.say, self.sleep, self.clock, self.basket = say, sleep, clock, basket
+        self.step_mm, self.slots = float(step_mm), max(int(slots), 1)
+        self.judge, self.ng_basket = judge, ng_basket
+        self.skip_hold = None
+        self.done_jobs = 0
+        self.placed = {}            # 바구니마다 놓은 수. 놓는 높이 = step_mm × (placed % slots)
+        self.counts = {"ok": 0, "ng": 0, "unknown": 0, "none": 0, None: 0}    # 판정 결과별로 옮긴 수
+        # set_auto(on) → 켜졌는가. 있으면 벨트 2를 평소 세워 두고 패널이 넘어올 때만 돌린다(2026-12-16 Lee)
+        self.set_auto = set_auto
+        self.auto_retry_at = None
+        self.busy = False           # arm1에 작업을 보내 기다리는 중(끝낼 때 stop을 보낼지)
+
+    def wait_leave_hold(self, timeout=15.0):
+        end = self.clock() + timeout
+        while self.clock() < end:
+            if not hold_count(self.read_state()):
+                return
+            self.sleep(0.2)
+
+    def manage_auto(self, text):
+        """벨트 2를 넘어온 패널(순서 기록)이 있을 때만 돌린다. 있는데 서 있으면 켜고, 다 집어 가 없고 세운 패널도
+        없으면 끈다. 라인이 켜기를 거절하면(카메라 줄 없음) 5초 뒤 다시 해 본다."""
+        if self.set_auto is None:
+            return
+        want = self.queue_front() is not None
+        manual = text is None or text.startswith("manual")
+        if want != manual:
+            return                      # 이미 바라는 상태다
+        if not want and hold_count(text):
+            return                      # 순서 기록에 없는 패널이 서 있다(손으로 올림). 세우지 않는다
+        now = self.clock()
+        if self.auto_retry_at is not None and now < self.auto_retry_at:
+            return
+        self.auto_retry_at = now + 5.0
+        ok = self.set_auto(want)
+        if want:
+            self.say("line2: 패널이 넘어와 벨트 2를 돌린다" if ok else
+                     "주의: line2: 패널이 넘어왔는데 자동이 켜지지 않았다(지금 %s). 5초 뒤 다시 켜 본다" % (text or "상태 없음"))
+        else:
+            self.say("line2: 남은 패널이 없어 벨트 2를 세운다" if ok else "주의: line2: 자동을 끄지 못했다")
+
+    def step(self):
+        """한 번 보고 할 일을 한다. 계속하면 True, 멈춰야 하면 False."""
+        st = self.arm_state()
+        if st in ("Hold", "Alarm", "NoReply", "Disconnected"):
+            self.say("line2 팔이 %s라 line2를 멈춘다. 팔 칸에서 풀고 다시 시작한다" % st)
+            return False
+        if st != "Idle":
+            self.sleep(0.2)
+            return True
+        text = self.read_state()
+        self.manage_auto(text)
+        if not hold_count(text):
+            self.skip_hold = None
+            self.sleep(0.2)
+            return True
+        if text == self.skip_hold:
+            self.sleep(0.3)
+            return True
+        item = self.queue_front()
+        poses = self.load_poses()
+        pick = panel_pick(item, poses)
+        why = None
+        if item is None:
+            why = "선 패널이 순서 기록에 없어 무엇인지 모른다(python3 cell_state.py로 본다)"
+        elif pick is None:
+            why = "%s를 집는 자세가 line2 팔에 없다(pick_%s를 가르친다)" % (item.get("kind"), item.get("kind"))
+        elif self.basket not in poses:
+            why = "바구니 자리 %s가 line2 팔에 없다" % self.basket
+        if why:
+            self.say("line2: 집지 않는다: %s. 패널을 치우면 다음으로 간다" % why)
+            self.skip_hold = text
+            return True
+        verdict, note = None, "판정 안 함"
+        if self.judge is not None:
+            res = self.judge(item)
+            verdict, note = panel_verdict_text(res)
+        dest = self.ng_basket if verdict in ("ng", "unknown") else self.basket
+        if dest not in poses:
+            self.say("line2: 집지 않는다: %s(%s)인데 놓을 자리 %s가 line2 팔에 없다. 가르치거나 패널을 치운다"
+                     % (item.get("kind"), note, dest))
+            self.skip_hold = text
+            return True
+        n = self.placed.get(dest, 0)
+        slot = n % self.slots
+        if slot == 0 and n:
+            self.say("line2: %s에 %d개를 놓았다. 처음 높이로 돌아가니 바구니를 비운다(쌓인 패널을 누르지 않게)"
+                     % (dest, self.slots))
+        dz = self.step_mm * slot
+        self.say("line2: %s(%s) %s → %s에서 집어 %s(+%.0f mm)에 놓는다"
+                 % (item.get("kind"), item.get("color") or "-", note, pick, dest, dz))
+        self.busy = True
+        try:
+            failed = self.run_job(pick, dest, item, dz) != 0
+        finally:
+            self.busy = False
+        if failed:
+            self.say("line2: %s 작업이 실패해 line2를 멈춘다. 팔과 부품을 보고 다시 시작한다" % item.get("kind"))
+            return False
+        self.queue_pop()
+        self.done_jobs += 1
+        self.placed[dest] = n + 1
+        self.counts[verdict] = self.counts.get(verdict, 0) + 1
+        self.wait_leave_hold()
+        return True
+
+
+def panel_verdict_text(res):
+    """panel_judge 결과 → (판정 ok·ng·unknown·none 또는 None, 알릴 말). None은 판정할 수 없었다(사진 도구 없음)."""
+    if res is None:
+        return None, "판정 못 함(판정 기준·앞뒤 촬영·사진 도구 가운데 없는 것이 있다. 시작할 때 알림, line2.yaml sweep_inspect, 셀 inspect:=true를 본다)"
+    v = res.get("verdict")
+    if v not in ("ok", "ng", "unknown", "none"):
+        return "unknown", "판정 오류(%s)" % res.get("why", v)
+    score = "" if res.get("score") is None or res.get("thr") is None else \
+        " %.3f/기준 %.3f" % (res["score"], res["thr"])
+    seen = "" if res.get("compared") is None else ", %d장 견줌" % res["compared"]
+    if v == "none":
+        return v, "판정 안 함(%s)" % res.get("why", "")
+    if v == "unknown":
+        return v, "모름(%s) → 사람이 다시 본다" % res.get("why", "")
+    return v, "%s(%s%s%s)" % ({"ok": "정상", "ng": "불량"}[v], res.get("shape"), score, seen)
 
 
 class SortLoop:
@@ -717,12 +883,149 @@ class SortLoop:
             self.done_jobs, c["ok"], c["ng"], c["unknown"], c[None])
 
 
+def panel_summary(panel):
+    if panel is None:
+        return ""
+    c = panel.counts
+    return ", line2 옮긴 패널 %d개(정상 %d, 불량 %d, 모름 %d, 판정 안 함 %d)" % (
+        panel.done_jobs, c.get("ok", 0), c.get("ng", 0), c.get("unknown", 0), c.get("none", 0) + c.get(None, 0))
+
+
+def start_panel_loop(args, cfg, link, arms, panel_line, panel_arm_name):
+    """line2 팔(arm1)의 PanelLoop를 뒤 스레드로 띄운다. (PanelLoop 또는 None, 끝낼 때 부를 함수).
+    노드가 없으면 line2 없이 간다. 끝낼 때는 멈추라고 알리고, 작업 중이면 그 팔에 stop을 보내고, line2 자동을
+    시작 전대로 되돌린다."""
+    import json
+    import threading
+    import arm_teleop
+    import cell_state
+    import mirobot
+    from std_msgs.msg import Bool, String
+    nothing = (None, lambda: None)
+    if not panel_arm_name:
+        return nothing
+    arm1 = arms.get(panel_arm_name)
+    if arm1 is None or not arm_teleop.wait_for_node(arm1):
+        print("line2: %s 컨트롤러 노드가 없어 line2는 돌리지 않는다(line1만 돈다)" % panel_arm_name)
+        return nothing
+    ns = (panel_line.get("namespace") or "").strip("/")
+    topic = (lambda t: "/%s/%s" % (ns, t)) if ns else (lambda t: "/" + t)
+    st = {"state": None, "insp": None, "photos": None, "photos_at": 0.0}
+    link.node.create_subscription(String, topic("line/state"), lambda m: st.__setitem__("state", m.data), 10)
+    auto_pub = link.node.create_publisher(Bool, topic("line/auto"), 10)
+
+    def on_insp(m):
+        st["insp"] = json.loads(m.data)
+
+    def on_photos(m):
+        st["photos"], st["photos_at"] = json.loads(m.data), time.monotonic()
+    link.node.create_subscription(String, topic("line/inspect"), on_insp, 10)
+    link.node.create_subscription(String, topic("line/inspect_photos"), on_photos, 10)
+    use_judge = "nojudge" not in args.words[2:]
+    judger = {"j": None}            # 뒤 스레드가 정상품 사진을 다 읽으면 채운다(약 15초)
+
+    def judge(item):
+        """서 있는 패널(item)을 이 패널의 앞뒤 촬영 사진으로 판정한다. 판정할 수 없으면(기준 파일·앞뒤 촬영·사진 도구가
+        없음) None. 원기둥처럼 판정을 아예 쓸 수 없을 때만 예전처럼 basket_poly로 간다."""
+        import panel_judge
+        if judger["j"] is None:
+            return None
+        insp = st["insp"]
+        if not insp or insp.get("kind") != "sweep":
+            return None                 # 앞뒤 촬영을 하지 않는다(line2.yaml sweep_inspect). 판정할 수 없다
+        if not insp.get("done"):
+            return {"verdict": "unknown", "why": "이 패널의 앞뒤 촬영이 끝나지 않았다(촬영 %s)" % insp.get("run")}
+        end = time.monotonic() + 3.0
+        while True:                 # 사진 도구가 이 촬영(run)의 폴더를 닫을 때까지 조금 기다린다
+            ph = st["photos"]
+            fresh = ph is not None and time.monotonic() - st["photos_at"] <= 3.0
+            if fresh and ph.get("run") == insp.get("run") and not ph.get("open") and ph.get("dir"):
+                break
+            if time.monotonic() > end:
+                if not fresh:
+                    return None
+                return {"verdict": "unknown", "why": "이 촬영(%s)의 사진이 없다(사진 도구의 마지막 촬영 %s)"
+                        % (insp.get("run"), ph.get("run"))}
+            time.sleep(0.1)
+        try:
+            return judger["j"].judge_dir(ph["dir"], panel_judge.shape_of(item.get("kind")))
+        except Exception as exc:
+            return {"verdict": "unknown", "why": "판정 오류 %s %s" % (type(exc).__name__, exc)}
+    args1 = copy.copy(args)
+    args1.arm = panel_arm_name
+    def poses():
+        return arm_teleop.load_poses().get(panel_arm_name, {})
+    if PANEL_BASKET not in poses():
+        print("주의: line2: 바구니 자리 %s가 %s에 없다. 가르치기 전까지 line2 패널은 집지 않는다" % (PANEL_BASKET, panel_arm_name))
+
+    def arm_state():
+        s = arm1.status()
+        return s["state"] if s else "NoReply"
+    panel = PanelLoop(lambda: st["state"], lambda: (cell_state.queue_items(PANEL_LINE) or [None])[0],
+                      lambda: cell_state.queue_pop(PANEL_LINE),
+                      lambda pick, place, item, dz: run_pick_place(args1, cfg, link, arm1, pick, place, confirm=False,
+                                                                   item=item, place_dz=dz),
+                      poses, arm_state, say=lambda m: print(m, flush=True),
+                      step_mm=mirobot.arm_setting(cfg, panel_arm_name, "basket_step_mm", BASKET_STEP_MM),
+                      slots=mirobot.arm_setting(cfg, panel_arm_name, "basket_slots", BASKET_SLOTS),
+                      set_auto=lambda on: set_line_auto(lambda v: auto_pub.publish(Bool(data=v)), lambda: st["state"], on),
+                      judge=judge if use_judge else None)
+    end = time.monotonic() + 2.0
+    while st["state"] is None and time.monotonic() < end:
+        time.sleep(0.05)
+    print("line2: 벨트 2는 서 있다가 arm2가 패널을 넘기면(순서 기록) 돌고, %s가 집어 넣은 뒤 남은 패널이 없으면 선다"
+          % panel_arm_name)
+    if use_judge:
+        print("line2 판정: 앞뒤 촬영 사진의 하얀 반사로 판정해 정상·판정 안 함 → %s, 불량·모름 → %s" % (PANEL_BASKET, PANEL_NG))
+        if PANEL_NG not in poses():
+            print("주의: line2: 불량 자리 %s가 %s에 없다. 불량·모름 패널은 집지 않고 기다린다" % (PANEL_NG, panel_arm_name))
+    else:
+        print("line2 판정: 하지 않는다(nojudge). 패널은 모두 %s로" % PANEL_BASKET)
+    stop = threading.Event()
+
+    def load_judge():
+        try:
+            import panel_judge
+            j = panel_judge.Judge()
+            path, made = j.load(log=lambda m: print("line2: " + m, flush=True))
+            judger["j"] = j
+            print("line2 판정 준비: %s (만든 때 %s). U처럼 기준값이 없는 모양은 판정하지 않는다" % (path, made), flush=True)
+        except Exception as exc:
+            print("주의: line2 판정 기준을 읽지 못했다: %s %s. 패널은 판정 없이 %s에 놓는다"
+                  " (python3 panel_judge.py build로 만든다)" % (type(exc).__name__, exc, PANEL_BASKET), flush=True)
+
+    def run():
+        try:
+            if use_judge:
+                load_judge()
+            while not stop.is_set() and panel.step():
+                pass
+            if not stop.is_set():
+                print("line2가 멈췄다(옮긴 패널 %d개). line1은 계속 돈다" % panel.done_jobs, flush=True)
+        except Exception as exc:
+            print("line2가 오류로 멈췄다: %s %s. line1은 계속 돈다" % (type(exc).__name__, exc), flush=True)
+    thread = threading.Thread(target=run, name="line2-loop", daemon=True)
+    thread.start()
+
+    def back():
+        stop.set()
+        if panel.busy:
+            arm1.send({"op": "stop"})
+            print("line2: %s에 stop을 보냈다. 이미 보낸 한 이동은 끝까지 간다" % panel_arm_name)
+        thread.join(timeout=3.0)
+        if not (st["state"] or "manual").startswith("manual"):
+            ok = set_line_auto(lambda on: auto_pub.publish(Bool(data=on)), lambda: st["state"], False)
+            print("line2 자동: %s" % ("껐다(벨트 2 정지)" if ok else "끄지 못했다. line2 벨트 칸에서 a로 끈다"))
+    return panel, back
+
+
 def cmd_sort_loop(args, cfg):
     """sort loop: 처음 한 번만 확인받고, 라인이 부품을 세울 때마다 구별해서 옮긴다. Ctrl+C로 끝낸다."""
     import json as _json
     import arm_teleop
     import cell_state
     import devices
+    import mirobot
     import parts_table
     import part_shapes
     from arm_ros import open_ros_arms
@@ -741,7 +1044,15 @@ def cmd_sort_loop(args, cfg):
     if not table.get("parts"):
         print("가르친 종류가 없다(arm_cmd.py <팔> learn <종류>)")
         return 1
-    link, arms = open_ros_arms(cfg, only=args.arm, signals=False)
+    # line2(arm1)도 같이 돌린다(2026-12-16 Lee). noline2면 이 팔의 라인만
+    panel_line, panel_arm_name = None, None
+    if "noline2" not in args.words[2:] and line_name != PANEL_LINE:
+        try:
+            panel_line = devices.line(PANEL_LINE)
+            panel_arm_name = mirobot.arm_for_controller(cfg, panel_line.get("controller"))
+        except Exception as exc:
+            print("line2: 설정을 읽지 못해 line2는 돌리지 않는다: %s" % exc)
+    link, arms = open_ros_arms(cfg, only=None if panel_arm_name else args.arm, signals=False)
     try:
         arm = arms[args.arm]
         if not arm_teleop.wait_for_node(arm):
@@ -768,7 +1079,7 @@ def cmd_sort_loop(args, cfg):
         reinspect_pub = link.node.create_publisher(Bool, topic("line/reinspect"), 10)
         reader = ShapeReader(link, ns)
         judge = None
-        if args.words[-1] == "nojudge":
+        if "nojudge" in args.words[2:]:
             print("원기둥 판정: 하지 않는다(nojudge). 검사를 마친 원기둥은 모두 %s로" % CYL_BASKET)
         else:
             try:
@@ -803,6 +1114,8 @@ def cmd_sort_loop(args, cfg):
             tab = parts_table.load()
             name = majority([g[0] for g in got])
             shape = {k: m for k, (m, _sd) in part_shapes.summarize([g[3] for g in got]).items()}
+            if not shape:
+                return None, None, NO_SHAPE
             kind, why, ranked = parts_table.classify(tab, name, shape)
             print("구별: 카메라 이름 %s, 가까운 종류 %s" % (name, ", ".join("%s %.1f" % (k, d) for d, k in ranked[:3]) or "-"))
             # 본 색을 실어 보낸다(형태로 고른 종류의 가르친 색과 다를 수 있다, part_item)
@@ -840,8 +1153,11 @@ def cmd_sort_loop(args, cfg):
             print("주의: 라인 자동이 켜지지 않았다(지금 %s). 카메라 줄이 안 오면 라인이 켜지 않는다. 런치 로그를 보고 "
                   "벨트 칸에서 a로 켠다. sort loop는 기다린다" % (latest["state"] or "라인 상태 없음"))
 
+        panel, panel_back = start_panel_loop(args, cfg, link, arms, panel_line, panel_arm_name)
+
         def auto_back():
             # 시작 전에 꺼져 있었으면 끝낼 때 다시 꺼 벨트를 세운다(팔이 멈췄는데 벨트가 부품을 계속 가져오지 않게)
+            panel_back()
             if was_manual:
                 ok = set_line_auto(lambda on: auto_pub.publish(Bool(data=on)), lambda: latest["state"], False)
                 print("라인 자동: %s" % ("껐다(벨트 정지)" if ok else "끄지 못했다. 벨트 칸에서 a로 끈다"))
@@ -855,10 +1171,10 @@ def cmd_sort_loop(args, cfg):
             while loop.step():
                 pass
         except KeyboardInterrupt:
-            print("\nsort loop를 끝낸다(%s)" % loop.summary())
+            print("\nsort loop를 끝낸다(%s%s)" % (loop.summary(), panel_summary(panel)))
             auto_back()
             return 0
-        print("sort loop가 멈췄다(%s)" % loop.summary())
+        print("sort loop가 멈췄다(%s%s)" % (loop.summary(), panel_summary(panel)))
         auto_back()
         return 1
     finally:
@@ -974,7 +1290,7 @@ def cmd_pick_place(args, cfg):
         link.close()
 
 
-def run_pick_place(args, cfg, link, arm, target, place, confirm=True, item=None):
+def run_pick_place(args, cfg, link, arm, target, place, confirm=True, item=None, place_dz=0.0):
     """열린 ROS 연결(link, arm)로 집어서 놓기 하나를 한다. confirm이면 확인 화면에서 y를 받고, 아니면 바로 보낸다
     (sort loop가 처음 한 번만 확인받고 부른다). item(종류·색·생김새)은 작업에 실어 보내 셀이 순서 기록에 적는다.
     성공 0, 아니면 1."""
@@ -1035,6 +1351,8 @@ def run_pick_place(args, cfg, link, arm, target, place, confirm=True, item=None)
     if ref and offset and (abs(offset["x"]) >= 0.05 or abs(offset["y"]) >= 0.05):
         pick["offset"] = offset
     cmd = {"op": "pick_place", "pick": pick, "place": {"name": place}}
+    if place_dz:
+        cmd["place"]["dz"] = float(place_dz)        # 저장한 자리보다 높여 놓는다(바구니에 쌓기)
     if item:
         cmd["item"] = dict(item)
     import cell_state

@@ -3,7 +3,7 @@
 #   위 칸       ros2 launch launch/giro_cell.launch.py <인자>  (런치 로그)
 #   아래 왼쪽   라인마다 벨트 키보드(conveyor_teleop.py). 그 라인 namespace로 간다
 #   아래 오른쪽 팔마다 조종 칸(arm_teleop.py --ros --arm armN --only). 컨트롤러 노드를 거친다
-# 넘긴 인자는 그대로 ros2 launch로 간다. lines:=가 없으면 line1이다.
+# 넘긴 인자는 그대로 ros2 launch로 간다. lines:=가 없으면 line1, detect:=가 없으면 color(색 찾기)다.
 #
 #   ./cell.sh
 #   ./cell.sh lines:=line1,line2
@@ -30,6 +30,12 @@ for arg in "$@"; do
     esac
     launch_args+=" $(printf '%q' "$arg")"
 done
+# detect:=를 주지 않으면 색 찾기로 띄운다. 부품 지문·sort loop·판정이 모두 색 찾기(camera-color.py) 기준이다.
+# 2026-12-16: detect 없이 띄워 블럭 찾기(camera-ros.py)로 떴고, 모양 값이 없어 sort loop가 부품을 하나도 알아보지 못했다.
+case " $* " in
+    *" detect:="*) ;;
+    *) launch_args+=" detect:=color"; echo "detect:=가 없어 색 찾기(detect:=color)로 띄운다. 블럭 찾기는 detect:=block" ;;
+esac
 
 # tmux는 이름 앞부분만 맞아도 그 세션을 찾는다. "="를 붙여 이름이 똑같은 세션만 찾는다.
 if tmux has-session -t "=$SESSION" 2>/dev/null; then

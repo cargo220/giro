@@ -62,6 +62,15 @@ class PlanJobTest(unittest.TestCase):
             with self.assertRaises(cj.JobRejected):
                 cj.plan_job(cmd, HERE, dict(s, carry_z_mm=bad), poses, CALIB, "line1")
 
+    def test_place_raised(self):
+        # 2026-12-16 Lee: arm1이 바구니에 놓을 때마다 놓는 높이를 20 mm씩 올린다(패널이 쌓인다). place의 dz(mm)
+        cmd = {"op": "pick_place", "pick": {"x": 230.0, "y": 10.0, "z": 55.0}, "place": {"name": "rework", "dz": 40.0}}
+        z = [st[1]["z"] for st in cj.plan_job(cmd, HERE, S, POSES, CALIB, "line1") if st[0] == "move"]
+        self.assertEqual(z, [150.0, 150.0, 75.0, 55.0, 150.0, 150.0, 130.0, 110.0, 150.0])   # 놓는 높이 70 + 40
+        for bad in (-5.0, 200.0, "abc"):
+            with self.assertRaises(cj.JobRejected):
+                cj.plan_job(dict(cmd, place={"name": "rework", "dz": bad}), HERE, S, POSES, CALIB, "line1")
+
     def test_always_enters_from_above(self):
         # 안전 높이가 원기둥 꼭대기보다 낮아도(2026-12-10 arm2 74.9) 집는 자리에는 위에서 곧게 내려간다
         cmd = {"op": "pick_place", "pick": {"x": 230.0, "y": 10.0, "z": 76.0}, "place": {"name": "rework"}}
@@ -93,15 +102,31 @@ class PlanJobTest(unittest.TestCase):
             cj.plan_job(dict(cmd, pick={"name": "pick_cyl", "offset": {"x": "a", "y": 0}}), HERE, S, poses, None, "line1")
         self.assertIn("명령 형식", str(ctx.exception))
 
-    def test_foreign_belt_spot_starts_with_hold(self):
+    def test_foreign_place_belt_held_only_while_placing(self):
+        # 2026-12-16 Lee: arm2가 line1에서 일하는 내내 line2가 섰다. 남의 벨트 위에 놓을 때는 놓는 자리 위에 온 뒤에만
+        # 그 벨트를 잡고, 놓고 올라오면 바로 푼다(release)
         poses = dict(POSES, poly_drop={"pose": dict(POSES["rework"]["pose"], x=170.0), "belt": "line2"},
                      roller={"pose": dict(POSES["rework"]["pose"], x=160.0), "belt": "line1"})
         cmd = {"op": "pick_place", "pick": {"x": 230.0, "y": 10.0, "z": 55.0, "belt": "line1"}, "place": {"name": "poly_drop"}}
         steps = cj.plan_job(cmd, HERE, S, poses, CALIB, "line1")
-        self.assertEqual(steps[0], ("hold", "line2"))
-        self.assertEqual(sum(st[0] == "hold" for st in steps), 1)
+        kinds = [st[0] for st in steps]
+        i, j = kinds.index("hold"), kinds.index("release")
+        self.assertEqual((steps[i], steps[j]), (("hold", "line2"), ("release", "line2")))
+        self.assertEqual((kinds.count("hold"), kinds.count("release")), (1, 1))
+        before = steps[i - 1]
+        self.assertEqual((before[0], before[1]["x"], before[1]["z"]), ("move", 170.0, 150.0))   # 놓는 자리 위 옮기는 높이에서
+        self.assertIn("pump", kinds[:i])                                       # 집기·들고 옮기기는 잡기 전에
+        self.assertEqual(kinds[j - 1], "move")                                 # 놓고 올라온 뒤에 푼다
+        self.assertEqual(j, len(steps) - 1)
         same = cj.plan_job(dict(cmd, place={"name": "roller"}), HERE, S, poses, CALIB, "line1")
         self.assertNotIn("hold", [st[0] for st in same])          # 자기 벨트는 잡지 않는다(펌웨어가 차례로 실행)
+
+    def test_foreign_pick_belt_held_from_start(self):
+        poses = dict(POSES, poly_drop={"pose": dict(POSES["rework"]["pose"], x=170.0), "belt": "line2"})
+        steps = cj.plan_job({"op": "pick_place", "pick": {"name": "poly_drop"}, "place": {"name": "rework"}},
+                            HERE, S, poses, None, "line1")
+        self.assertEqual(steps[0], ("hold", "line2"))                          # 남의 벨트에서 집으면 처음부터 잡는다
+        self.assertNotIn("release", [st[0] for st in steps])                   # 작업이 끝날 때 푼다
 
     def test_rejections(self):
         pick = {"op": "pick_place", "pick": {"x": 230.0, "y": 10.0, "z": 55.0}, "place": {"name": "rework"}}
@@ -267,7 +292,7 @@ class PlanJobTest(unittest.TestCase):
         poses = dict(POSES, poly_drop={"pose": dict(POSES["rework"]["pose"], x=170.0), "belt": "line2"})
         steps = cj.plan_job({"op": "pick_place", "pick": {"name": "rework"}, "place": {"name": "poly_drop"}},
                             HERE, S, poses, None, "line1")
-        self.assertEqual(steps[0], ("hold", "line2"))
+        self.assertIn(("hold", "line2"), steps)
         self.assertNotIn("note", [st[0] for st in steps])
         self.assertEqual([st[1]["z"] for st in steps if st[0] == "move"][-2], 70.0)
 

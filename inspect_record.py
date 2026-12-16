@@ -25,6 +25,8 @@
 
 import argparse
 import json
+import re
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -33,6 +35,17 @@ ROOT = Path(__file__).resolve().parent
 OUT = ROOT / "dataset" / "inspect"
 MIN_FRAMES = 8          # cylinder_judge.MIN_FRAMES와 같다
 MAX_GAP_DEG = 20.0      # cylinder_judge.MAX_GAP_DEG와 같다
+RUN_NAME = re.compile(r"^\d{8}-\d{6}(-\d+)?$")     # 이 도구가 만든 폴더 이름(<시각>, 같은 초면 <시각>-2)
+
+
+def prune(out_dir, keep):
+    """out_dir에서 이 도구가 만든 폴더(RUN_NAME)를 이름(시각) 순으로 가장 최근 keep개만 남기고 지운다. 지운 폴더 목록.
+    line2 판정용 사진(state/panel_live)이 쌓이지 않게 한다(2026-12-16 Lee: 사진은 모으지 않고 판정만)."""
+    runs = sorted(p for p in Path(out_dir).iterdir() if p.is_dir() and RUN_NAME.match(p.name))
+    gone = runs[:max(len(runs) - keep, 0)]
+    for p in gone:
+        shutil.rmtree(p, ignore_errors=True)
+    return gone
 
 
 def max_gap(angles):
@@ -46,8 +59,9 @@ def max_gap(angles):
 class InspectRecorder:
     """한 장마다 찍을지 정하고, 원기둥(검사 한 번)마다 폴더를 나눈다. 파일 쓰기는 save(path, image)로 넘겨받는다."""
 
-    def __init__(self, out_dir, save, rev_mm=113.1, step_mm=2.0, max_gap_deg=MAX_GAP_DEG, clock=time.time):
+    def __init__(self, out_dir, save, rev_mm=113.1, step_mm=2.0, max_gap_deg=MAX_GAP_DEG, clock=time.time, keep=None):
         self.out_dir = Path(out_dir)
+        self.keep = keep                # 있으면 새 폴더를 만들 때 가장 최근 keep개만 남긴다(prune)
         self.save = save
         self.rev_mm = rev_mm
         self.step_mm = step_mm
@@ -80,6 +94,8 @@ class InspectRecorder:
                 k += 1
                 self.run_dir = self.out_dir / ("%s-%d" % (stamp, k))
             self.run_dir.mkdir(parents=True)
+            if self.keep:
+                prune(self.out_dir, self.keep)
             self.run, self.last_dir, self.angles = run, self.run_dir, []
             self.d0, self.last_d, self.count = d, None, 0
         if self.last_d is not None and abs(d - self.last_d) < self.step_mm:
@@ -116,6 +132,7 @@ def main(argv=None):
     ap.add_argument("--max-gap-deg", type=float, default=MAX_GAP_DEG,
                     help="둘레에서 이보다 크게 빈 각도가 없어야 다 찍은 것(complete)")
     ap.add_argument("--out", default=str(OUT), help="저장 폴더")
+    ap.add_argument("--keep", type=int, default=None, help="있으면 가장 최근 이만큼의 폴더만 남긴다(판정용, 사진을 모으지 않음)")
     args = ap.parse_args(argv)
 
     import cv2
@@ -132,7 +149,8 @@ def main(argv=None):
     def save(path, img):
         cv2.imwrite(str(path), cv2.cvtColor(img, cv2.COLOR_RGB2BGR))
 
-    rec = InspectRecorder(args.out, save, rev_mm=args.rev_mm, step_mm=args.step_mm, max_gap_deg=args.max_gap_deg)
+    rec = InspectRecorder(args.out, save, rev_mm=args.rev_mm, step_mm=args.step_mm, max_gap_deg=args.max_gap_deg,
+                          keep=args.keep)
     latest = {"d": None, "insp": None, "busy": False}
     rclpy.init()
     node = Node("inspect_record")
@@ -155,7 +173,8 @@ def main(argv=None):
     node.create_subscription(Float32, topic("conveyor/position"), lambda m: latest.__setitem__("d", m.data), 10)
     node.create_subscription(String, topic("line/inspect"), lambda m: latest.__setitem__("insp", json.loads(m.data)), 10)
     node.create_subscription(Bool, topic("line/arm_busy"), lambda m: latest.__setitem__("busy", m.data), 10)
-    print("롤러 검사 사진 모으기: %s, 벨트 %.1f mm마다, %s에 저장. Ctrl+C로 끝낸다" % (args.line, args.step_mm, args.out))
+    print("검사 사진 모으기: %s, 벨트 %.1f mm마다, %s에 저장%s. Ctrl+C로 끝낸다" % (
+        args.line, args.step_mm, args.out, "(가장 최근 %d개 폴더만 남김)" % args.keep if args.keep else ""))
     try:
         rclpy.spin(node)
     except KeyboardInterrupt:

@@ -69,7 +69,8 @@
 #   둘레 사각형(bx·w 또는 by·h)으로 재고, 없으면 sweep_len_px로 둔다. 한 부품은 한 번만 찍는다(세운 부품이 치워지면 다음 부품).
 #   구간마다 벨트 위치 D로 목표를 넘었는지 보고, 정해진 시간 안에 못 가면(벨트가 안 돎) 그만 찍고 정렬로 간다.
 #   진행은 line/inspect(JSON)로 낸다: active, done, run(촬영 번호), kind "sweep", leg(구간 0~2), half_mm.
-#   inspect_record.py(런치가 dataset/sweep에 띄움)가 이것을 보고 사진을 벨트 위치와 함께 모은다. 롤러 검사와 같이 켜지 않는다.
+#   inspect_record.py(런치가 띄움. 평소 state/panel_live, sweep_save면 dataset/sweep)가 이것을 보고 사진을 벨트 위치와 함께
+#   찍는다. sort loop의 line2가 그 사진으로 판정한다(panel_judge.py). 롤러 검사와 같이 켜지 않는다.
 #
 # 구독  /blocks String, /conveyor/position Float32, /conveyor/moving Bool, /line/auto Bool, /line/arm_busy Bool
 # 발행  /conveyor/speed Int32, /conveyor/move Float32
@@ -178,6 +179,7 @@ class LineController(Node):
         self.sweep_margin_mm = float(p("sweep_margin_mm", 5.0))
         self.sweep_max_mm = float(p("sweep_max_mm", 50.0))       # 한쪽으로 가는 거리 상한(영역·벨트 끝)
         self.sweep_speed = abs(int(p("sweep_speed", 20)))        # 0~100. 20이면 8 mm/s
+        p("sweep_save", False)          # 사진을 dataset/sweep에 모을지. 런치(launch/line_parts.py)가 쓴다
         self.sweep = None               # 찍는 중이거나 찍은 부품이 서 있으면 {"run", "legs", "i", …}
         self.sweep_run = 0
         self.swept = False              # 지금 세운 부품을 앞뒤로 찍었는가

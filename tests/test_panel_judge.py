@@ -95,5 +95,46 @@ class VerdictTest(unittest.TestCase):
         self.assertEqual(pj.frame_scores(test, {"r1": [pj.Frame(9.0, "g9", a)]}), [])   # 1.5 mm 안에 정상품 사진이 없다
 
 
+class LiveJudgeTest(unittest.TestCase):
+    """셀에서 쓰는 빠른 판정(2026-12-16 Lee: 판정해 불량은 basket_ng). 판정은 evaluate와 같아야 한다."""
+
+    def test_fast_judge_matches_full_scores(self):
+        a = pj.reflection(scene())
+        dent = pj.reflection(scene(blob=(15, 10)))
+        refs = {"r1": [pj.Frame(float(i), "g%d" % i, a) for i in range(20)],
+                "r2": [pj.Frame(float(i), "h%d" % i, a) for i in range(20)]}
+        normal = [pj.Frame(float(i), "f%d" % i, a) for i in range(12)]
+        bad = normal[:5] + [pj.Frame(5.0, "bad", dent)] + normal[6:]
+        thr = 0.1
+        ok = pj.fast_judge(normal, refs, thr)
+        self.assertEqual(ok["verdict"], "ok")
+        self.assertEqual(ok["compared"], 12)
+        ng = pj.fast_judge(bad, refs, thr)
+        self.assertEqual(ng["verdict"], "ng")
+        self.assertEqual(ng["frame"]["file"], "bad")                   # 넘는 사진에서 바로 멈춘다
+        self.assertEqual(ng["compared"], 6)
+        full = pj.run_score(pj.frame_scores(bad, refs))
+        self.assertEqual(pj.verdict(full, thr), "ng")                  # 전부 견준 판정과 같다
+        few = pj.fast_judge(normal[:3], refs, thr)
+        self.assertEqual(few["verdict"], "unknown")                    # 견준 사진이 MIN_COMPARED 아래
+        none = pj.fast_judge(normal, {"r1": [pj.Frame(99.0, "far", a)]}, thr)
+        self.assertEqual((none["verdict"], none["compared"]), ("unknown", 0))   # 같은 벨트 위치 정상품이 없다
+
+    def test_shape_of(self):
+        self.assertEqual(pj.shape_of("4_tank"), "H")
+        self.assertEqual(pj.shape_of("rear_blue"), "shield")
+        self.assertEqual(pj.shape_of("rear_green"), "shield")
+        self.assertEqual(pj.shape_of("boomerang_yellow"), "boomerang")
+        self.assertEqual(pj.shape_of("u_shape"), "U")
+        self.assertEqual(pj.shape_of("NG-4_tank"), "H")                  # NG 이름은 모양만 본다
+        self.assertIsNone(pj.shape_of("cyl"))
+        self.assertIsNone(pj.shape_of(None))
+
+    def test_judge_skips_shape_without_threshold(self):
+        j = pj.Judge(path="/nonexistent")
+        self.assertEqual(j.judge_dir("/nowhere", "U")["verdict"], "none")
+        self.assertEqual(j.judge_dir("/nowhere", None)["verdict"], "none")
+
+
 if __name__ == "__main__":
     unittest.main()

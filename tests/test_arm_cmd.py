@@ -377,6 +377,141 @@ class LineAutoTest(unittest.TestCase):
         self.assertFalse(arm_cmd.set_line_auto(publish, read, True, wait=1.0, clock=clock, sleep=sleep))
 
 
+class PanelLoopTest(unittest.TestCase):
+    """line2(arm1): 앞뒤 촬영을 마친 패널이 서면 순서 기록 맨 앞의 종류로 집는 자세를 골라 바구니에 놓는다(2026-12-16 Lee)."""
+    POSES = {"pick_4_tank": {}, "pick_boomerang": {}, "pick_u_shape": {}, "basket_poly": {}, "basket_ng": {}}
+
+    def test_panel_pick(self):
+        pick = arm_cmd.panel_pick
+        self.assertEqual(pick({"kind": "boomerang_green", "pick": "pick_4_tank"}, self.POSES), "pick_boomerang")
+        self.assertEqual(pick({"kind": "4_tank", "pick": "pick_4_tank"}, self.POSES), "pick_4_tank")
+        self.assertEqual(pick({"kind": "u_shape", "pick": "pick_u_shape"}, self.POSES), "pick_u_shape")
+        self.assertEqual(pick({"kind": "rear_blue", "pick": "pick_4_tank"}, self.POSES), "pick_4_tank")   # pick_rear가 없으면 arm2 자세 이름
+        self.assertIsNone(pick({"kind": "x_part", "pick": "pick_x"}, self.POSES))
+        self.assertIsNone(pick(None, self.POSES))
+
+    def make(self, states, queue, poses=None, fail=False, arm="Idle", judge=None):
+        log = {"jobs": [], "said": [], "popped": 0}
+        st = list(states)
+        q = list(queue)
+
+        def read_state():
+            return st.pop(0) if len(st) > 1 else st[0]
+
+        def run_job(pick, place, item, dz=0.0):
+            log["jobs"].append((pick, place, item.get("kind")))
+            log.setdefault("dz", []).append(dz)
+            return 1 if fail else 0
+
+        def pop():
+            log["popped"] += 1
+            return q.pop(0) if q else None
+        def set_auto(on):
+            log.setdefault("auto", []).append(on)
+            return True
+        loop = arm_cmd.PanelLoop(read_state, lambda: q[0] if q else None, pop, run_job,
+                                 lambda: self.POSES if poses is None else poses, lambda: arm,
+                                 say=log["said"].append, sleep=lambda s: None, clock=iter(range(10 ** 6)).__next__,
+                                 set_auto=set_auto, judge=judge)
+        return loop, log, q
+
+    def test_judge_picks_basket(self):
+        # 2026-12-16 Lee: 앞뒤 촬영 뒤 판정해 불량은 basket_ng, 정상은 basket_poly. 모름도 사람이 다시 보게 basket_ng
+        results = [{"verdict": "ng", "shape": "H", "score": 0.6, "thr": 0.5, "compared": 3},
+                   {"verdict": "ok", "shape": "H", "score": 0.3, "thr": 0.5, "compared": 60},
+                   {"verdict": "unknown", "why": "견준 사진이 4장뿐"},
+                   {"verdict": "none", "shape": "U", "why": "기준값 없음"},
+                   None]                                                # 사진 도구가 없다
+        items = [{"kind": "4_tank", "pick": "pick_4_tank"} for _ in results]
+        seen = []
+
+        def judge(item):
+            seen.append(item["kind"])
+            return results[len(seen) - 1]
+        loop, log, _ = self.make(["hold 1", "feed"] * 5, items, judge=judge)
+        for _ in results:
+            self.assertTrue(loop.step())
+        self.assertEqual([j[1] for j in log["jobs"]], ["basket_ng", "basket_poly", "basket_ng", "basket_poly", "basket_poly"])
+        self.assertEqual(log["dz"], [0.0, 0.0, 20.0, 20.0, 40.0])        # 바구니마다 따로 쌓는다
+        self.assertEqual(loop.counts["ng"], 1)
+        self.assertEqual(loop.counts["unknown"], 1)
+        self.assertTrue(any("사진 도구" in m for m in log["said"]))
+        self.assertIn("불량 1", arm_cmd.panel_summary(loop))
+
+    def test_ng_without_ng_basket_waits(self):
+        poses = {"pick_4_tank": {}, "basket_poly": {}}
+        loop, log, _ = self.make(["hold 1"], [{"kind": "4_tank", "pick": "pick_4_tank"}], poses=poses,
+                                 judge=lambda item: {"verdict": "ng", "shape": "H"})
+        self.assertTrue(loop.step())
+        self.assertEqual(log["jobs"], [])                               # 불량을 정상 바구니에 넣지 않는다
+        self.assertEqual(log["popped"], 0)
+        self.assertTrue(any("basket_ng" in m for m in log["said"]))
+
+    def test_picks_front_item_into_basket(self):
+        loop, log, _ = self.make(["hold 1", "hold 1", "feed", "feed"], [{"kind": "boomerang_blue", "pick": "pick_4_tank"}])
+        self.assertTrue(loop.step())
+        self.assertEqual(log["jobs"], [("pick_boomerang", "basket_poly", "boomerang_blue")])
+        self.assertEqual(log["popped"], 1)                              # 옮긴 부품은 순서 기록에서 꺼낸다
+        self.assertTrue(loop.step())
+        self.assertEqual(len(log["jobs"]), 1)                           # 서 있는 부품이 없으면 기다린다
+
+    def test_basket_height_steps_up(self):
+        # 놓을 때마다 20 mm씩 높여 다섯 번(0~80 mm) 뒤에는 처음 높이로, 그때 바구니를 비우라고 알린다
+        items = [{"kind": "4_tank", "pick": "pick_4_tank"} for _ in range(6)]
+        loop, log, _ = self.make(["hold 1", "feed"] * 6, items)
+        for _ in range(6):
+            self.assertTrue(loop.step())
+        self.assertEqual(log["dz"], [0.0, 20.0, 40.0, 60.0, 80.0, 0.0])
+        self.assertEqual(sum("비운다" in m for m in log["said"]), 1)
+
+    def test_belt2_runs_only_when_panel_comes(self):
+        # 2026-12-16 Lee: 벨트 2는 평소 서 있다가, arm2가 패널을 넘기면(순서 기록이 생기면) 돌고, 다 집어 가면 선다
+        loop, log, q = self.make(["manual"], [])
+        self.assertTrue(loop.step())
+        self.assertEqual(log.get("auto"), None)                         # 넘어온 패널이 없으면 켜지 않는다
+        q.append({"kind": "4_tank", "pick": "pick_4_tank"})
+        self.assertTrue(loop.step())
+        self.assertEqual(log["auto"], [True])                           # 패널이 넘어오면 켠다
+        loop2, log2, _ = self.make(["hold 1", "hold 1", "feed", "feed", "manual", "manual"], [{"kind": "4_tank", "pick": "pick_4_tank"}])
+        self.assertTrue(loop2.step())                                   # 집어 바구니로, 순서 기록이 빈다
+        self.assertTrue(loop2.step())
+        self.assertEqual(log2["auto"], [False])                         # 남은 패널이 없어 세운다
+        self.assertTrue(loop2.step())
+        self.assertEqual(log2["auto"], [False])                         # 이미 섰으면 더 보내지 않는다
+
+    def test_unknown_held_panel_keeps_belt(self):
+        # 순서 기록은 비었는데 패널이 서 있으면(손으로 올림) 세우지 않고 알린다
+        loop, log, _ = self.make(["hold 1"], [])
+        self.assertTrue(loop.step())
+        self.assertEqual(log.get("auto"), None)
+
+    def test_unknown_panel_waits(self):
+        loop, log, _ = self.make(["hold 1"], [])
+        self.assertTrue(loop.step()); self.assertTrue(loop.step())
+        self.assertEqual(log["jobs"], [])
+        self.assertEqual(sum("순서 기록" in m for m in log["said"]), 1)    # 같은 hold에는 한 번만 알린다
+        loop2, log2, _ = self.make(["hold 1"], [{"kind": "x_part", "pick": "pick_x"}])
+        self.assertTrue(loop2.step())
+        self.assertEqual(log2["jobs"], [])
+        self.assertEqual(log2["popped"], 0)
+        loop3, log3, _ = self.make(["hold 1"], [{"kind": "4_tank", "pick": "pick_4_tank"}], poses={"pick_4_tank": {}})
+        self.assertTrue(loop3.step())
+        self.assertEqual(log3["jobs"], [])                              # 바구니 자리가 없다
+        self.assertTrue(any("basket_poly" in m for m in log3["said"]))
+
+    def test_failed_job_stops_and_keeps_queue(self):
+        loop, log, _ = self.make(["hold 1"], [{"kind": "4_tank", "pick": "pick_4_tank"}], fail=True)
+        self.assertFalse(loop.step())
+        self.assertEqual(log["popped"], 0)
+
+    def test_arm_stop_states(self):
+        loop, log, _ = self.make(["hold 1"], [{"kind": "4_tank"}], arm="Alarm")
+        self.assertFalse(loop.step())
+        loop2, log2, _ = self.make(["hold 1"], [{"kind": "4_tank"}], arm="Run")
+        self.assertTrue(loop2.step())
+        self.assertEqual(log2["jobs"], [])
+
+
 class SortLoopTest(unittest.TestCase):
     """sort loop: 처음 한 번만 확인받고, 부품이 설 때마다 구별해서 옮긴다. 원기둥은 롤러 검사와 맞물린다."""
     POSES = {"pick_4_tank": {}, "poly_drop": {"belt": "line2"}, "pick_cyl": {}, "roller": {}, "park": {}}

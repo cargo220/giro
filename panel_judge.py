@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 # line2 패널 불량 판정: 앞뒤 촬영(line_controller_node.py sweep_inspect) 사진의 하얀 링 반사를 같은 벨트 위치의 정상품과 견준다.
 # 설계: docs/superpowers/specs/2026-12-16-panel-sweep-judge-design.md, 과정·결과: docs/2026-12-16-line2-panel-judge.md
-# 시연(2026-12-16) 흐름에는 넣지 않았다(Lee). 발표 자료용으로 만든 과정과 결과를 남긴다.
+# 12-16 16:40부터 셀 흐름에 넣었다(Lee): arm_cmd.py sort loop의 line2가 Judge로 판정해 불량·모름은 basket_ng, 정상은 basket_poly.
+#   python3 panel_judge.py build                    # 셀 기준값 models/panel_judge.json(정상품을 하나씩 빼고 견줌, 약 2분)
+#   python3 panel_judge.py check <폴더…>            # 셀과 같은 빠른 판정으로 판정해 본다
 #
 #   python3 panel_judge.py evaluate                 # 이름표(dataset/sweep/labels.json)대로 모양마다 기준값을 잡고 불량을 판정, 그림까지
 #   python3 panel_judge.py judge dataset/sweep/<시각> --shape H   # 폴더 하나를 그 모양의 정상품과 견준다
@@ -196,6 +198,145 @@ def verdict(score, thr):
     if score is None or thr is None:
         return "no_ref"
     return "ng" if score > thr else "ok"
+
+
+# ---------- 셀에서 쓰는 판정(2026-12-16 Lee: line2가 앞뒤 촬영 뒤 판정해 불량은 basket_ng로) ----------
+# 기준값은 미리 잡아 MODEL에 둔다(python3 panel_judge.py build, 정상품을 하나씩 빼고 견주느라 몇 분 걸림).
+# 셀(arm_cmd.py sort loop의 line2)은 Judge.load()로 정상품 사진의 하얀 반사를 한 번 읽어 두고, 패널마다 judge_dir로 판정한다.
+MODEL = ROOT / "models" / "panel_judge.json"
+MIN_COMPARED = 10        # 견준 사진이 이보다 적으면 모름(앞뒤 촬영이 중간에 멈췄거나 놓인 방향이 다름)
+MIN_NORMALS = 3          # 정상품이 이보다 적은 모양은 판정하지 않는다(U는 정상 2개뿐이고 불량품도 없다, 12-16 Lee)
+# 부품 표 종류의 모양 이름(parts_table.family) → 판정 모양. NG- 이름은 판정에 쓰지 않는다(모양만 본다)
+FAMILY_SHAPE = {"4_tank": "H", "rear": "shield", "boomerang": "boomerang", "u_shape": "U"}
+
+
+def shape_of(kind):
+    """부품 종류 이름 → 판정 모양(H·boomerang·shield·U). 모르면 None."""
+    import parts_table
+    if not kind:
+        return None
+    k = kind[3:] if kind.upper().startswith("NG-") else kind
+    return FAMILY_SHAPE.get(parts_table.family(k))
+
+
+def fast_judge(test, refs, thr, min_compared=MIN_COMPARED):
+    """evaluate와 판정이 같은 빠른 판정. 사진 점수는 정상품 가운데 가장 닮은 것과의 점수이고 폴더는 사진 점수의 최댓값이라,
+    사진마다 벨트 위치가 가까운 정상품부터 견주다 기준값 아래가 하나 나오면 그 사진은 정상으로 넘어가고, 모든 정상품이
+    기준값을 넘는 사진이 나오면 바로 불량이다(전부 견주면 패널 하나에 20~25초, 12-16 잼).
+    {"verdict" ok·ng·unknown, "score"(넘은 사진 점수 또는 견준 사진 가운데 가장 큰 점수), "thr", "compared", "frames", "frame"}"""
+    compared, worst = 0, None
+    for f in test:
+        cands = []
+        for name, frames in refs.items():
+            if not frames:
+                continue
+            near = min(frames, key=lambda g: abs(g.offset - f.offset))
+            gap = abs(near.offset - f.offset)
+            if gap <= OFFSET_TOL:
+                cands.append((gap, name, near))
+        cands.sort(key=lambda c: c[0])
+        best = None
+        for _, name, near in cands:
+            c = compare(f.r, near.r)
+            if c is None:
+                continue
+            if best is None or c[0] < best[0]:
+                best = (c[0], name, near.file)
+            if c[0] <= thr:
+                break
+        if best is None:
+            continue
+        compared += 1
+        rec = {"file": f.file, "offset_mm": round(f.offset, 2), "score": round(best[0], 4), "ref": best[1],
+               "ref_file": best[2]}
+        if worst is None or rec["score"] > worst["score"]:
+            worst = rec
+        if best[0] > thr:
+            return {"verdict": "ng", "score": rec["score"], "thr": thr, "compared": compared, "frames": len(test),
+                    "frame": rec}
+    out = {"verdict": "ok", "score": worst["score"] if worst else None, "thr": thr, "compared": compared,
+           "frames": len(test), "frame": worst}
+    if compared < min_compared:
+        out["verdict"] = "unknown"
+        out["why"] = ("정상품과 견준 사진이 %d장뿐이다(%d장 아래. 찍은 사진 %d장, 앞뒤 촬영이 중간에 멈췄거나 놓인 방향·윤곽이 다르다)"
+                      % (compared, min_compared, len(test)))
+    return out
+
+
+def _loo_one(key, others, dirs):
+    """정상품 하나(key)를 나머지(others)와 견준 폴더 점수. build가 프로세스마다 부른다."""
+    runs = {k: load_run(ROOT / dirs[k]) for k in [key] + list(others)}
+    return key, run_score(frame_scores(runs[key], {j: runs[j] for j in others}))
+
+
+def build(lab, out=MODEL, workers=None, log=print):
+    """모양마다 정상품을 하나씩 빼고 견준 점수로 기준값을 잡아 out에 쓴다. 정상품끼리 견줄 수 없으면(U) 기준값 None."""
+    from concurrent.futures import ProcessPoolExecutor
+    model = {"made": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "params": {
+        "crop": CROP, "sat_min": SAT_MIN, "white_min": WHITE_MIN, "edge": EDGE, "shift": SHIFT, "box": BOX,
+        "offset_tol_mm": OFFSET_TOL, "min_iou": MIN_IOU, "max_rot": MAX_ROT, "margin": MARGIN, "leg": LEG},
+        "shapes": {}}
+    jobs = []
+    for shape in SHAPES:
+        # ref가 false인 정상품은 셀 기준에서 뺀다(지금 카메라 자리와 다를 때 등, 이름표에 까닭을 적는다)
+        normals = sorted(k for k, e in lab.items() if e.get("use") and not e["ng"] and e.get("shape") == shape
+                         and e.get("ref", True))
+        dirs = {k: str(folder_of(k, lab[k]).relative_to(ROOT)) for k in normals}
+        model["shapes"][shape] = {"normals": dirs, "loo": {}, "threshold": None}
+        if len(normals) >= 2:
+            jobs += [(shape, k, [j for j in normals if j != k], dirs) for k in normals]
+    with ProcessPoolExecutor(workers) as ex:
+        futs = [(shape, ex.submit(_loo_one, k, others, dirs)) for shape, k, others, dirs in jobs]
+        for shape, fut in futs:
+            k, s = fut.result()
+            model["shapes"][shape]["loo"][k] = s
+    for shape, sh in model["shapes"].items():
+        sh["threshold"] = threshold(list(sh["loo"].values()))
+        if len(sh["normals"]) < MIN_NORMALS:
+            sh["threshold"], sh["why"] = None, "정상품이 %d개뿐이다(%d개 아래)" % (len(sh["normals"]), MIN_NORMALS)
+        log("%-9s 정상품 %d개, 빼고 견준 점수 %s → 기준값 %s" % (
+            shape, len(sh["normals"]), ", ".join("-" if v is None else "%.3f" % v for v in sh["loo"].values()) or "-",
+            "없음(판정 안 함)" if sh["threshold"] is None else "%.3f" % sh["threshold"]))
+    out = Path(out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(model, ensure_ascii=False, indent=1), encoding="utf-8")
+    return model
+
+
+class Judge:
+    """셀에서 쓰는 패널 판정. load()로 기준값과 정상품 하얀 반사를 한 번 읽고, judge_dir(폴더, 모양)로 판정한다."""
+
+    def __init__(self, path=MODEL, min_compared=MIN_COMPARED):
+        self.path, self.min_compared = Path(path), min_compared
+        self.thr, self.refs, self.dirs, self.made = {}, {}, {}, None
+
+    def load(self, log=None):
+        model = json.loads(self.path.read_text(encoding="utf-8"))
+        self.made = model.get("made")
+        for shape, sh in model["shapes"].items():
+            if sh.get("threshold") is None or len(sh["normals"]) < MIN_NORMALS:
+                continue
+            self.thr[shape] = float(sh["threshold"])
+            self.dirs[shape] = {k: (ROOT / d).resolve() for k, d in sh["normals"].items()}
+            self.refs[shape] = {k: load_run(ROOT / d) for k, d in sh["normals"].items()}
+            if log:
+                log("패널 판정 %s: 기준값 %.3f, 정상품 %d개(사진 %d장)" % (
+                    shape, self.thr[shape], len(self.refs[shape]), sum(len(v) for v in self.refs[shape].values())))
+        return self.path, self.made
+
+    def judge_dir(self, folder, shape):
+        """{"verdict" ok·ng·unknown·none, "shape", "score", "thr", "compared", "frames", "why", "sec"}.
+        none은 판정하지 않는 모양(정상품끼리 견줄 수 없거나 모르는 모양)이다."""
+        t0 = time.monotonic()
+        if shape not in self.thr:
+            return {"verdict": "none", "shape": shape,
+                    "why": "%s는 기준값이 없어 판정하지 않는다" % (shape or "모르는 모양")}
+        test = load_run(folder)
+        me = Path(folder).resolve()
+        refs = {k: v for k, v in self.refs[shape].items() if self.dirs[shape][k] != me}   # 정상품 폴더 자신과는 견주지 않는다
+        out = fast_judge(test, refs, self.thr[shape], self.min_compared)
+        out.update({"shape": shape, "sec": round(time.monotonic() - t0, 1)})
+        return out
 
 
 def labels(path=SWEEP / "labels.json"):
@@ -441,8 +582,30 @@ def main(argv=None):
     j = sub.add_parser("judge", help="폴더 하나를 그 모양의 정상품(이름표)과 견준다")
     j.add_argument("folder")
     j.add_argument("--shape", required=True, choices=SHAPES)
+    b = sub.add_parser("build", help="셀에서 쓸 기준값을 잡아 models/panel_judge.json에 쓴다")
+    b.add_argument("--out", default=str(MODEL))
+    b.add_argument("--workers", type=int, default=None)
+    c = sub.add_parser("check", help="셀과 같은 빠른 판정(models/panel_judge.json)으로 폴더들을 판정한다")
+    c.add_argument("folders", nargs="+")
+    c.add_argument("--shape", choices=SHAPES, default=None, help="없으면 이름표의 모양")
     args = ap.parse_args(argv)
     lab = labels()
+    if args.cmd == "build":
+        build(lab, args.out, args.workers)
+        print("기준값 %s" % args.out)
+        return 0
+    if args.cmd == "check":
+        jd = Judge()
+        jd.load(log=print)
+        by_dir = {folder_of(k, e).resolve(): e for k, e in lab.items()}
+        for folder in args.folders:
+            e = by_dir.get(Path(folder).resolve(), {})
+            r = jd.judge_dir(folder, args.shape or e.get("shape"))
+            print("%s %s%s: %s 점수 %s / 기준 %s, 견준 %s/%s장, %s초 %s" % (
+                Path(folder).name, e.get("shape", "?"), "(불량품)" if e.get("ng") else "", r["verdict"],
+                r.get("score"), None if r.get("thr") is None else round(r["thr"], 3), r.get("compared"),
+                r.get("frames"), r.get("sec"), r.get("why", "")))
+        return 0
     if args.cmd == "figures":
         rep = args.report or str(sorted((ROOT / "runs").glob("panel-judge-*/report.json"))[-1])
         for p in presentation(rep, args.out, lab):

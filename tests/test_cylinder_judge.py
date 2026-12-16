@@ -70,5 +70,31 @@ class InspectDirTest(unittest.TestCase):
             self.assertAlmostEqual(ad.read_inspect_dir(d)[1]["angle"], 30.0 / ad.REV_MM * 360.0)
 
 
+class OverVerdictTest(unittest.TestCase):
+    """2026-12-16 현장: 초록 정상(150814)과 노랑 NG-M1(154219)이 둘 다 1.17배·이웃 2장으로 같았다. 장 수로는 못 가르니
+    이웃 2장 규칙을 두고, 정상품이 기준 가까이 오는 M2·M3 기준값을 현장 정상품으로 올린다(threshold_scale)."""
+
+    def test_rules(self):
+        v = cj.over_verdict
+        self.assertEqual(cj.NEED_ADJACENT, 2)
+        self.assertEqual(v(0, 0), ("ok", False))
+        self.assertEqual(v(2, 2), ("ng", False))          # 노랑 NG-M1 154219: 이웃 2장
+        self.assertEqual(v(1, 1), ("ok", False))          # 한 장만 따로: 흩어진 헛경보(빨강 151006)
+        self.assertEqual(v(2, 1), ("ok", False))
+        self.assertEqual(v(10, 3), ("ng", False))
+        self.assertEqual(v(4, 1), ("unknown", True))      # 여럿 넘었는데 붙어 있지 않다: 한 바퀴 더
+
+    def test_field_scale(self):
+        import json, os, tempfile, argparse
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "cylinder.json")
+            with open(path, "w") as f:
+                json.dump({"cam1": {"threshold_scale": {"M2": 1.3}}}, f)
+            args = argparse.Namespace(camera="cam1", config=path)
+            self.assertEqual(cj.field_scale(args, "M2"), 1.3)
+            self.assertEqual(cj.field_scale(args, "M1"), 1.0)
+            self.assertEqual(cj.field_scale(argparse.Namespace(camera="cam1", config=os.path.join(tmp, "x.json")), "M2"), 1.0)
+
+
 if __name__ == "__main__":
     unittest.main()

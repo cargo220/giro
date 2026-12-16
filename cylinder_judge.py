@@ -12,8 +12,9 @@
 #    "type": 종류, "mode": 방식, "worst": {"file", "angle_deg", "score"}, "over": [기준을 넘은 장], "frames": 쓴 장 수,
 #    "dropped": 뺀 장 수, "streak": 이웃해 이어서 넘은 장 수, "max_gap_deg": 본 각도의 가장 큰 빈 곳, "elapsed_s": 걸린 초}
 # 라인 검사 폴더는 찍힌 순서의 마지막 한 바퀴만 쓴다("trimmed": 앞에서 뺀 장 수, last_lap).
-# ng는 찍힌 순서로 이웃한 NEED_ADJACENT장 넘게 이어서 기준을 넘었을 때다.
-# unknown은 원기둥을 찾은 장이 MIN_FRAMES보다 적거나, 한 장만 따로 넘었거나, 불량을 못 찾았는데 본 각도에
+# ng는 찍힌 순서로 이웃한 NEED_ADJACENT장 넘게 이어서 기준을 넘었을 때다. 이웃하지 않고 넘은 장이 FEW_OVER장 이하면
+# 흩어진 헛경보로 보고 ok다(over_verdict).
+# unknown은 원기둥을 찾은 장이 MIN_FRAMES보다 적거나, 여러 장이 넘었는데 붙어 있지 않거나, 불량을 못 찾았는데 본 각도에
 #   MAX_GAP_DEG보다 큰 빈 곳이 있을 때다(못 본 곳을 정상이라 하지 않는다). 이때는 "relook": true(한 바퀴 더 보면 정한다).
 #   기준값이 없거나 화면 상태(health)가 bad일 때도 unknown이지만 "relook": false다(다시 돌려도 같다).
 # "health": 학습 사진(기준 화면)과 견준 둘레 밝기·선명도 비, 원기둥 자리 이동, 반사 띠 이동·기울기, 상자 크기 비와
@@ -38,7 +39,30 @@ MIN_FRAMES = 8
 # 이웃한 이만큼의 장(찍힌 순서로 붙어 있고 둘레 각도 차가 max_gap 이하)이 함께 기준을 넘어야 불량이다.
 # 한 장만 넘으면 헛경보일 수도, 약한 찍힘일 수도 있어 정하지 않고 unknown(한 바퀴 더 보면 정한다)을 낸다
 # (2026-12-15 Fable 검토와 검증). 찍힘은 둘레 약 25°라 7.5°마다 찍은 NG-M1은 5~7장이 이어서 넘었다.
+# 2026-12-16 현장: 초록 정상(150814)과 노랑 NG-M1(154219)이 둘 다 1.17배·이웃 2장으로 같았다(3장으로 올렸더니 NG-M1을
+# 놓쳤다). 장 수로는 못 가르니 2장을 두고, 정상품이 기준 가까이 오는 M2·M3는 기준값을 현장 정상품으로 올린다
+# (config/cylinder.json threshold_scale, field_scale). 노랑 NG-M1은 M1 기준으로 본다.
 NEED_ADJACENT = 2
+FEW_OVER = 2        # 이웃하지 않고 이만큼 이하로 넘으면 흩어진 헛경보로 보고 정상(빨강 정상 151006: 한 장 1.34배)
+
+
+def field_scale(args, part_type):
+    """config/cylinder.json 카메라 칸의 threshold_scale(종류별 기준값 배율, 현장 정상품으로 맞춘 값). 없으면 1."""
+    try:
+        return float((ad.load_config(args.camera, args.config).get("threshold_scale") or {}).get(part_type, 1.0))
+    except Exception:
+        return 1.0
+
+
+def over_verdict(n_over, streak, need=NEED_ADJACENT, few=FEW_OVER):
+    """기준을 넘은 장 수와 이웃해 넘은 최대 장 수로 (결과, 한 바퀴 더 볼지). 빈 각도·화면 상태는 따로 본다."""
+    if n_over <= 0:
+        return "ok", False
+    if streak >= need:
+        return "ng", False
+    if n_over <= few:
+        return "ok", False
+    return "unknown", True
 # 원기둥을 찾은 장 사이가 이 각도보다 크게 비면 그 사이를 못 본 것이다. 불량을 못 찾았어도 정상이라 하지 않고
 # unknown을 낸다(카메라가 1초 멈추면 약 38°가 사진 없이 지나간다). 라인 검사는 약 6.4°, 촬영 도구는 15°마다 찍는다.
 MAX_GAP_DEG = 20.0
@@ -172,6 +196,8 @@ def judge_turn(name, frames, model, backbone, args):
         th = (model["thresholds"].get("_any") or {}).get(mode)
     if args.threshold is not None:
         th = args.threshold
+    elif th is not None:
+        th = th * field_scale(args, T)
     href = model.get("health_ref") or {}
     health = ad.health_check(ad.turn_health(keep, crops, shapes, cfg), href.get(T) or href.get("_all"))
     sw = ad.BLUR_SWITCH.get(mode)
@@ -181,6 +207,8 @@ def judge_turn(name, frames, model, backbone, args):
         th = (model["thresholds"].get(T) or {}).get(mode) or (model["thresholds"].get("_any") or {}).get(mode)
         if args.threshold is not None:
             th = args.threshold
+        elif th is not None:
+            th = th * field_scale(args, T)
     angles = [fr["angle"] for fr in keep]
     if mode == "gap":
         sc, info = ad.streak_gap(crops, shapes, cfg)
@@ -205,15 +233,18 @@ def judge_turn(name, frames, model, backbone, args):
         res["ratio"] = round(float(sc[i] / th), 3)
         res["over"] = [keep[k]["name"] for k in range(len(keep)) if over[k]]
         res["streak"] = over_streak(angles, over, args.max_gap)
-        res["result"] = "ng" if any(over) and res["streak"] >= args.need_adjacent else "ok"
-        if any(over) and res["result"] == "ok":
-            # 헛경보일 수도, 약한 찍힘일 수도 있다. 정상이라 하지 않고 한 바퀴 더 본다
+        n_over = sum(over)
+        res["result"], relook = over_verdict(n_over, res["streak"], args.need_adjacent, getattr(args, "few_over", FEW_OVER))
+        if res["result"] == "unknown":
+            # 여러 장이 넘었는데 이어지지 않았다. 헛경보일 수도, 약한 찍힘일 수도 있어 한 바퀴 더 본다
             res["result_raw"] = "ok"
-            res["result"] = "unknown"
-            res["relook"] = True
-            res["why"] = "기준을 넘은 장이 이웃 없이 따로 있다(이어서 %d장, %d장 넘어야 불량). 한 바퀴 더 보면 정한다" % (
-                res["streak"], args.need_adjacent)
-        elif res["result"] == "ok" and gap > args.max_gap:
+            res["relook"] = relook
+            res["why"] = "기준을 넘은 장 %d장이 이어지지 않았다(이어서 %d장, %d장 넘어야 불량). 한 바퀴 더 보면 정한다" % (
+                n_over, res["streak"], args.need_adjacent)
+        elif res["result"] == "ok" and n_over:
+            res["why"] = "기준을 넘은 장 %d장이 흩어져 있어 정상으로 본다(이어서 %d장, %d장 넘어야 불량)" % (
+                n_over, res["streak"], args.need_adjacent)
+        if res["result"] == "ok" and gap > args.max_gap:
             # 본 곳에서 불량을 못 찾았을 뿐, 못 본 각도가 있다. 찾은 불량(ng)은 그대로 둔다
             res["result_raw"] = "ok"
             res["result"] = "unknown"
@@ -245,7 +276,7 @@ class Judge:
         self.args = argparse.Namespace(
             type=None, mode=None, model=str(model or ad.MODEL_PATH), camera=camera,
             config=str(config or ad.CONFIG_PATH), threshold=None, threads=threads, ignore_health=False,
-            need_adjacent=NEED_ADJACENT, max_gap=float(max_gap),
+            need_adjacent=NEED_ADJACENT, few_over=FEW_OVER, max_gap=float(max_gap),
             rev_mm=ad.REV_MM if rev_mm is None else float(rev_mm))
         self.model = None
         self.backbone = None
@@ -290,6 +321,8 @@ def main(argv=None):
     ap.add_argument("--ignore-health", action="store_true", help="화면 상태가 bad여도 판정을 낸다(시험용)")
     ap.add_argument("--need-adjacent", type=int, default=NEED_ADJACENT,
                     help="이웃한 몇 장이 함께 기준을 넘어야 불량인가(1이면 한 장만 넘어도 불량)")
+    ap.add_argument("--few-over", type=int, default=FEW_OVER,
+                    help="이웃하지 않고 이만큼 이하로 넘으면 흩어진 헛경보로 보고 정상")
     ap.add_argument("--rev-mm", type=float, default=ad.REV_MM,
                     help="원기둥 한 바퀴의 벨트 거리(config/line.yaml rev_mm과 같게). inspect 폴더의 각도와 마지막 한 바퀴에 쓴다")
     ap.add_argument("--max-gap", type=float, default=MAX_GAP_DEG,
