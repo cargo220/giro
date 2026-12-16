@@ -86,6 +86,21 @@ class InspectRecordTest(unittest.TestCase):
             self.assertNotIn("inspect_record_line2", names("line2", dict(OPTS, inspect="true"), dev))
             self.assertEqual(line_parts.inspect_lines(["line1", "line2"], dev), ["line1"])
 
+    def test_sweep_line_gets_recorder_in_sweep_folder(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            sweep = Path(d) / "sweep.yaml"
+            sweep.write_text("line_controller:\n  ros__parameters:\n    axis: \"x\"\n    sweep_inspect: true\n")
+            dev = {**DEV, "lines": {**DEV["lines"], "line2": dict(DEV["lines"]["line2"], params=str(sweep))}}
+            nodes = {n["name"]: n for n in line_parts.describe("line2", dict(OPTS, inspect="true"), dev, ARMS)}
+            rec = nodes["inspect_record_line2"]
+            self.assertEqual(rec["extra"][:2], ["--line", "line2"])
+            self.assertTrue(rec["extra"][rec["extra"].index("--out") + 1].endswith("dataset/sweep"))
+            self.assertNotIn("--rev-mm", rec["extra"])
+            self.assertEqual(line_parts.inspect_lines(["line1", "line2"], dev), ["line1", "line2"])
+            self.assertNotIn("inspect_record_line2",
+                             {n["name"] for n in line_parts.describe("line2", OPTS, dev, ARMS)})   # inspect:=false
+
     def test_plain_script_command_has_no_ros_args(self):
         rec = {"name": "inspect_record_line1", "script": "inspect_record.py", "namespace": "", "params": [],
                "extra": ["--line", "line1"], "ros": False}

@@ -126,6 +126,30 @@ class AlignPrecisionTest(unittest.TestCase):
 
 
 @unittest.skipUnless(HAVE_ROS, "rclpy를 불러올 수 없다")
+class FeedTimeoutTest(unittest.TestCase):
+    """공급 중 부품이 안 보이면 feed_timeout_sec 뒤 자동을 끈다. 0이면 끄지 않는다(2026-12-16 line2: arm2가 패널을
+    놓기 전에 30초가 지나 line2가 스스로 멈췄다)."""
+
+    def setUp(self):
+        import line_controller_node as lc
+        rclpy.init()
+        self.node = lc.LineController()
+
+    def tearDown(self):
+        self.node.destroy_node()
+        rclpy.shutdown()
+
+    def test_timeout_and_off(self):
+        n = self.node
+        n.feed_since = 100.0
+        n.feed_timeout_sec = 30.0
+        self.assertFalse(n.feed_timed_out(129.0))
+        self.assertTrue(n.feed_timed_out(131.0))
+        n.feed_timeout_sec = 0.0
+        self.assertFalse(n.feed_timed_out(100000.0))
+
+
+@unittest.skipUnless(HAVE_ROS, "rclpy를 불러올 수 없다")
 class CameraGapTest(unittest.TestCase):
     """카메라 /blocks 줄이 끊긴 동안 벨트를 세우고 기다렸다가, 다시 오면 하던 일을 잇는다(2026-12-10 cam1 센서 멈춤)."""
 

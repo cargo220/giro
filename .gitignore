@@ -5,6 +5,7 @@ dataset/stream/
 sim/mirobot/
 state/
 dataset/inspect/
+dataset/sweep/
 
 # 학습 산출물(3301 train/run_3301.sh가 가져옴). 크고 다시 만들 수 있어 넣지 않는다
 models/

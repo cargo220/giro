@@ -62,6 +62,15 @@
 #   - line/reinspect(True)가 오면(판정이 모름, arm_cmd.py sort loop) 검사 번호를 새로 매겨 한 바퀴를 처음부터 다시 본다.
 #   - 진행은 line/inspect(JSON)로 낸다: active, done, run(검사 번호), range_mm, need_mm, reversing, photo_wait.
 #
+# 앞뒤 촬영 (sweep_inspect: true, line2 패널 불량 사진, 2026-12-15 Lee)
+#   링 조명이 비친 띠는 화면에서 늘 같은 자리에 있다. 정렬이 끝나면 벨트를 공급 반대쪽으로 S, 앞으로 2S, 다시 반대쪽으로 S
+#   움직여(속도 sweep_speed) 띠가 패널 면 전체를 지나가게 하고, 처음 자리로 돌아오면 다시 정렬해 선다(hold, 팔이 집는다).
+#   S = (패널 길이 px + 띠 폭 sweep_ring_px) / |px_per_mm| / 2 + sweep_margin_mm, 상한 sweep_max_mm. 패널 길이는 카메라 줄의
+#   둘레 사각형(bx·w 또는 by·h)으로 재고, 없으면 sweep_len_px로 둔다. 한 부품은 한 번만 찍는다(세운 부품이 치워지면 다음 부품).
+#   구간마다 벨트 위치 D로 목표를 넘었는지 보고, 정해진 시간 안에 못 가면(벨트가 안 돎) 그만 찍고 정렬로 간다.
+#   진행은 line/inspect(JSON)로 낸다: active, done, run(촬영 번호), kind "sweep", leg(구간 0~2), half_mm.
+#   inspect_record.py(런치가 dataset/sweep에 띄움)가 이것을 보고 사진을 벨트 위치와 함께 모은다. 롤러 검사와 같이 켜지 않는다.
+#
 # 구독  /blocks String, /conveyor/position Float32, /conveyor/moving Bool, /line/auto Bool, /line/arm_busy Bool
 # 발행  /conveyor/speed Int32, /conveyor/move Float32
 #       /line/state   String  "manual" "feed" "align" "hold 2" 같은 상태, 바뀔 때와 1초마다
@@ -84,6 +93,7 @@ import cell_state
 import part_shapes
 
 BLOCK_RE = re.compile(r"([A-Z]+)@(-?\d+),(-?\d+)")
+SPEED_MM_S = 0.4    # 벨트 속도 1(0~100)에 mm/s. feed_speed 30이면 12 mm/s(config/line.yaml)
 
 
 class Track:
@@ -158,6 +168,19 @@ class LineController(Node):
         self.photos = None              # 마지막 line/inspect_photos
         self.photos_at = 0.0
         self.photo_silent_warned = False
+        # 앞뒤 촬영(위 머리 주석)
+        self.sweep_inspect = bool(p("sweep_inspect", False))
+        if self.sweep_inspect and self.roller_inspect:
+            self.get_logger().warn("roller_inspect와 sweep_inspect를 같이 켰다. 롤러 검사만 한다")
+            self.sweep_inspect = False
+        self.sweep_ring_px = float(p("sweep_ring_px", 30.0))     # 링 반사 띠의 벨트 방향 폭(px)
+        self.sweep_len_px = float(p("sweep_len_px", 80.0))       # 패널 길이를 못 잴 때 쓰는 값(px)
+        self.sweep_margin_mm = float(p("sweep_margin_mm", 5.0))
+        self.sweep_max_mm = float(p("sweep_max_mm", 50.0))       # 한쪽으로 가는 거리 상한(영역·벨트 끝)
+        self.sweep_speed = abs(int(p("sweep_speed", 20)))        # 0~100. 20이면 8 mm/s
+        self.sweep = None               # 찍는 중이거나 찍은 부품이 서 있으면 {"run", "legs", "i", …}
+        self.sweep_run = 0
+        self.swept = False              # 지금 세운 부품을 앞뒤로 찍었는가
 
         self.tracks = {}
         self.next_id = 1
@@ -256,8 +279,8 @@ class LineController(Node):
     def on_blocks(self, msg):
         now = time.time()
         self.last_blocks = now
-        if self.align_on == "lead":
-            found = self.edge_points(msg.data)
+        if self.align_on == "lead" or self.sweep_inspect:
+            found = self.edge_points(msg.data)     # 앞뒤 촬영도 둘레 사각형으로 패널 길이를 잰다
         else:
             found = [(c, float(x), float(y)) for c, x, y in BLOCK_RE.findall(msg.data)]
         self.match(found, now)
@@ -395,6 +418,12 @@ class LineController(Node):
     def camera_silent(self, now=None):
         return (time.time() if now is None else now) - self.last_blocks > self.camera_silent_sec
 
+    def feed_timed_out(self, now):
+        """공급 중 부품이 feed_timeout_sec 넘게 안 보였다. 0 이하면 시간 제한 없이 계속 공급한다(2026-12-16 line2:
+        arm2가 패널을 놓기 전에 30초가 지나 line2가 스스로 멈췄다). 롤러 검사 중에는 보지 않는다."""
+        return (self.feed_timeout_sec > 0 and now - self.feed_since > self.feed_timeout_sec
+                and not self.inspecting())
+
     def set_auto(self, on):
         if not on:
             self.pending_auto = False
@@ -442,10 +471,15 @@ class LineController(Node):
         self.state = state
         if state == "feed":
             self.feed_since = time.time()
+            self.swept, self.sweep = False, None   # 새 부품을 받는다
             self.send_speed(self.camera_dir * self.feed_speed)
         elif state == "manual":
             self.want_speed = None
             self.reverse_from = None
+            self.swept, self.sweep = False, None
+        elif state == "sweep":
+            # 처음이든, 팔 작업·카메라 끊김 뒤 잇는 것이든 지금 구간의 목표로 다시 출발한다
+            self.start_leg(time.time())
         elif state == "reverse":
             self.reverse_req = False
             if self.reverse_from is None:
@@ -494,12 +528,14 @@ class LineController(Node):
                 self.feed_since = now
             if self.lead_in_zone():
                 self.enter("align")
-            elif now - self.feed_since > self.feed_timeout_sec and not self.inspecting():
+            elif self.feed_timed_out(now):
                 self.get_logger().warn("%.0f초 동안 블럭이 안 보여 벨트를 세운다. a로 다시 켠다" % self.feed_timeout_sec)
                 self.send_speed(0)
                 self.enter("manual")
         elif self.state == "align":
             self.step_align(now)
+        elif self.state == "sweep":
+            self.step_sweep(now)
         elif self.state == "hold":
             if self.reverse_req and self.inspecting():
                 self.enter("reverse")
@@ -599,6 +635,71 @@ class LineController(Node):
         self.tracks = {}
         self.enter("feed")
 
+    # ── 앞뒤 촬영 ─────────────────────────────────────────
+
+    def aligned(self):
+        """정렬이 끝났다. 이 부품을 아직 앞뒤로 찍지 않았으면 찍고, 찍었으면 선다."""
+        if self.sweep_inspect and not self.swept and self.belt_d is not None:
+            self.start_sweep()
+        else:
+            self.enter("hold")
+
+    def start_sweep(self):
+        lead = self.lead_cluster()
+        ext = self.cluster_extent(lead) if lead else None
+        length = (ext[1] - ext[0]) if ext else self.sweep_len_px
+        half = min((length + self.sweep_ring_px) / abs(self.px_per_mm) / 2.0 + self.sweep_margin_mm,
+                   self.sweep_max_mm)
+        back = -self.camera_dir          # 처음에는 공급 반대쪽(들어오는 쪽)으로 간다. 벨트 끝에서 먼저 멀어진다
+        d0 = self.belt_d
+        self.sweep_run += 1
+        self.sweep = {"run": self.sweep_run, "d0": d0, "half_mm": half, "length_px": length,
+                      "legs": [d0 + back * half, d0 - back * half, d0], "i": 0, "done": False}
+        self.get_logger().info("앞뒤 촬영 %d: 패널 길이 %.0f px%s, 띠 %.0f px → 한쪽 %.1f mm씩(%s, 속도 %d)" % (
+            self.sweep_run, length, "" if ext else "(못 재서 기본값)", self.sweep_ring_px, half,
+            "D%+.1f → D%+.1f → 처음 자리" % (back * half, -back * half), self.sweep_speed))
+        self.enter("sweep")
+
+    def start_leg(self, now):
+        sw = self.sweep
+        if sw is None or self.belt_d is None:
+            return
+        target = sw["legs"][sw["i"]]
+        sw["from"] = self.belt_d
+        sw["sign"] = 1 if target >= self.belt_d else -1
+        sw["leg_t0"] = now
+        mm_s = SPEED_MM_S * max(self.sweep_speed, 1)
+        sw["leg_limit"] = abs(target - self.belt_d) / mm_s * 2.0 + 5.0
+        self.send_speed(sw["sign"] * self.sweep_speed)
+        self.report(force=True)
+
+    def step_sweep(self, now):
+        sw = self.sweep
+        if sw is None:
+            self.enter("align")
+            return
+        if self.belt_d is None:
+            return
+        target = sw["legs"][sw["i"]]
+        if (target - self.belt_d) * sw["sign"] <= 0:
+            sw["i"] += 1
+            if sw["i"] >= len(sw["legs"]):
+                self.finish_sweep("앞뒤 촬영 %d 끝. 처음 자리로 돌아와 다시 맞춘다" % sw["run"])
+            else:
+                self.start_leg(now)
+            return
+        if now - sw["leg_t0"] > sw["leg_limit"]:
+            self.finish_sweep("앞뒤 촬영 %d: %.0f초 안에 D %.1f에 못 갔다(지금 %.1f). 벨트가 도는지 본다. 그만 찍고 맞춘다"
+                              % (sw["run"], sw["leg_limit"], target, self.belt_d), warn=True)
+
+    def finish_sweep(self, why, warn=False):
+        self.send_speed(0)
+        self.sweep["done"] = True
+        self.swept = True               # 같은 부품을 또 돌지 않는다
+        (self.get_logger().warn if warn else self.get_logger().info)(why)
+        self.report(force=True)
+        self.enter("align")
+
     def arm_pause(self, now):
         """팔이 이 라인 앞에서 일하는 중이거나 막 끝났으면 벨트를 세우고 판단을 미룬다. 미루는 중이면 True."""
         busy = self.arm_busy and now - self.arm_busy_at <= self.arm_busy_fresh_sec
@@ -622,7 +723,7 @@ class LineController(Node):
         # 팔과 들고 간 부품이 남긴 추적을 버리고 새로 본다. 세웠던 부품을 집어 갔으면 hold가 비어 다음 부품으로 간다.
         self.tracks = {}
         self.get_logger().info("팔 작업이 끝나 라인을 다시 본다(%s)" % self.state)
-        if self.state in ("feed", "align", "reverse"):
+        if self.state in ("feed", "align", "reverse", "sweep"):
             self.enter(self.state)
         else:
             self.report(force=True)
@@ -636,7 +737,7 @@ class LineController(Node):
             gap = now - self.camera_gap_since
             self.camera_gap_since = None
             self.get_logger().info("카메라 줄이 다시 온다(%.1f초 끊김). 하던 일을 잇는다(%s)" % (gap, self.state))
-            if self.state in ("feed", "align", "reverse"):
+            if self.state in ("feed", "align", "reverse", "sweep"):
                 self.enter(self.state)
             else:
                 self.report(force=True)
@@ -704,11 +805,11 @@ class LineController(Node):
         if abs(rem) <= self.tolerance_px:
             self.get_logger().info("정렬 끝: 중심 %s %.1f px (목표 %.0f, 차이 %+.1f px, 검출 %d장)" % (
                 self.axis, center, self.target(), -rem, n))
-            self.enter("hold")
+            self.aligned()
             return
         if self.align_tries >= self.max_align:
             self.get_logger().warn("%d번 맞춰도 %.1f px 남았다. 이 자리에서 세운다" % (self.align_tries, rem))
-            self.enter("hold")
+            self.aligned()
             return
         # 남은 px만큼 카메라 쪽으로 옮긴다. 음수면 지나친 것이라 반대로 되돌린다.
         mm = self.camera_dir * rem / gain
@@ -740,6 +841,7 @@ class LineController(Node):
         if self.empty_since is None:
             self.empty_since = now
         elif now - self.empty_since >= self.clear_sec:
+            self.swept, self.sweep = False, None   # 다음 부품은 새로 앞뒤로 찍는다
             if self.lead_in_zone():
                 # 뒤 덩어리가 이미 범위 안 가까이 와 있다. 공급 없이 바로 중앙에 맞춘다.
                 self.get_logger().info("세운 덩어리를 다 치웠다. 범위 안 다음 덩어리를 맞춘다")
@@ -776,6 +878,15 @@ class LineController(Node):
             self.inspect_pub.publish(String(data=json.dumps({"active": False, "done": False, "range_mm": 0.0,
                                                              "need_mm": self.rev_mm + self.rev_margin_mm,
                                                              "reversing": False})))
+        elif self.sweep_inspect:
+            sw = self.sweep
+            if sw is not None and self.state == "sweep":
+                text += " 촬영 %d/%d (±%.0f mm)" % (sw["i"] + 1, len(sw["legs"]), sw["half_mm"])
+            # 사진 도구는 active이고 done이 아닐 때만 찍고, run이 바뀌면 새 폴더에 찍는다
+            self.inspect_pub.publish(String(data=json.dumps({
+                "active": sw is not None, "done": bool(sw and sw["done"]), "run": sw["run"] if sw else None,
+                "kind": "sweep", "leg": sw["i"] if sw else None, "half_mm": round(sw["half_mm"], 1) if sw else None,
+                "range_mm": round(abs(self.belt_d - sw["d0"]), 1) if sw and self.belt_d is not None else 0.0})))
         self.state_pub.publish(String(data=text))
 
 

@@ -86,15 +86,21 @@ def describe(line_name, opts, devices_cfg=None, arms_cfg=None):
             extra += ["--max-gap-deg", settings["photo_max_gap_deg"]]
         nodes.append({"name": "inspect_record_" + line_name, "script": "inspect_record.py", "namespace": ns,
                       "params": [], "extra": extra, "ros": False})
+    elif opts.get("inspect", "false") == "true" and opts["camera"] == "true" and settings.get("sweep_inspect") == "true":
+        # 앞뒤 촬영(line2 패널). 같은 사진 도구를 dataset/sweep에 띄운다. 벨트가 천천히 앞뒤로 가니 1 mm마다 한 장
+        nodes.append({"name": "inspect_record_" + line_name, "script": "inspect_record.py", "namespace": ns,
+                      "params": [], "extra": ["--line", line_name, "--out", str(ROOT / "dataset" / "sweep"),
+                                              "--step-mm", "1.0"], "ros": False})
     return nodes
 
 
 def inspect_lines(names, devices_cfg=None):
-    """라인 이름들 가운데 롤러 검사(roller_inspect)가 켜진 라인."""
+    """라인 이름들 가운데 검사 사진을 찍는 라인(롤러 검사 roller_inspect나 앞뒤 촬영 sweep_inspect가 켜짐)."""
     out = []
     for name in names:
         line = devices.line(name, devices_cfg)
-        if dict(line_params(ROOT / line["params"])).get("roller_inspect") == "true":
+        settings = dict(line_params(ROOT / line["params"]))
+        if settings.get("roller_inspect") == "true" or settings.get("sweep_inspect") == "true":
             out.append(name)
     return out
 

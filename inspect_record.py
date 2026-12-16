@@ -90,6 +90,9 @@ class InspectRecorder:
         meta = {"file": name, "time": round(self.clock(), 3), "d": round(d, 2),
                 "angle_deg": round(((d - self.d0) / self.rev_mm * 360.0) % 360.0, 1),
                 "range_mm": insp.get("range_mm")}
+        if insp.get("kind") == "sweep":
+            # line2 앞뒤 촬영: 각도는 뜻이 없고, 처음 자리에서 벨트가 간 거리(d − d0)와 구간(leg 0~2)이 쓸모 있다
+            meta.update({"kind": "sweep", "leg": insp.get("leg"), "offset_mm": round(d - self.d0, 2)})
         with open(self.run_dir / "meta.jsonl", "a", encoding="utf-8") as f:
             f.write(json.dumps(meta, ensure_ascii=False) + "\n")
         self.last_d = d

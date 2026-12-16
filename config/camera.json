@@ -47,7 +47,8 @@
           72,
           190,
           100
-        ]
+        ],
+        "DRAW_FRAME": false
       }
     },
     "camera-capture.py": {

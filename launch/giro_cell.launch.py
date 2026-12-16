@@ -87,6 +87,6 @@ def cell_actions(context):
         if LaunchConfiguration("camera").perform(context) != "true":
             nodes.append(LogInfo(msg="giro_cell: inspect:=true지만 camera:=false라 롤러 검사 사진을 찍지 않는다."))
         elif not line_parts.inspect_lines(names):
-            nodes.append(LogInfo(msg="giro_cell: inspect:=true지만 띄운 라인(%s)에 롤러 검사(roller_inspect)가 "
-                                     "켜진 라인이 없어 사진을 찍지 않는다." % ",".join(names)))
+            nodes.append(LogInfo(msg="giro_cell: inspect:=true지만 띄운 라인(%s)에 롤러 검사(roller_inspect)나 "
+                                     "앞뒤 촬영(sweep_inspect)이 켜진 라인이 없어 사진을 찍지 않는다." % ",".join(names)))
     return nodes

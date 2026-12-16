@@ -12,6 +12,14 @@ line_controller:
     center_x: 220.0         # 세울 자리: cam2 찾는 영역(config/camera.json 125, 72, 190, 100) 가운데. arm1이 집기 좋은 자리면 바꾼다
     center_y: 122.0
     feed_speed: 30          # 공급 속도 0~100. 30이면 12 mm/s
+    # 앞뒤 촬영(패널 불량 사진, line_controller_node.py 머리 주석, 2026-12-15 Lee): 정렬 뒤 벨트를 앞뒤로 움직여 링 반사 띠가
+    # 패널 전체를 지나가게 한다. 셀을 inspect:=true로 띄우면 dataset/sweep/<시각>/에 사진이 쌓인다.
+    sweep_inspect: true       # 2026-12-16 Lee: 정상품 사진을 더 찍으려고 다시 켬
+    sweep_ring_px: 30.0     # 링 반사 띠의 벨트 방향(x) 폭 px. 아직 재지 않은 값이라 패널 하나로 화면을 보고 맞춘다
+    sweep_len_px: 80.0      # 패널 길이를 못 잴 때 쓰는 값 px
+    sweep_margin_mm: 5.0    # 한쪽 거리에 더하는 여유
+    sweep_max_mm: 50.0      # 한쪽으로 가는 거리 상한. 패널이 벨트 끝·영역 밖으로 너무 나가지 않게
+    sweep_speed: 20         # 0~100. 20이면 8 mm/s. 느릴수록 사진이 촘촘하다
     approach_px: 40.0       # 덩어리 중심이 중앙에서 이만큼 앞에 오면 세우고 정렬한다
     tolerance_px: 5.0       # 정렬 허용 오차
     max_align: 3            # 정렬 이동을 최대 몇 번 보낼지
@@ -20,6 +28,6 @@ line_controller:
     lost_sec: 1.0           # 이 시간 못 보면 블럭이 없어진 것으로 본다
     clear_sec: 1.0          # 세운 덩어리를 다 치우고 이만큼 지나면 다음 덩어리로 간다
     settle_sec: 0.4         # 벨트가 선 뒤 이만큼 기다렸다 잰다
-    feed_timeout_sec: 30.0  # 공급 중 이 시간 동안 블럭이 안 보이면 벨트를 세우고 수동으로 돌아간다
+    feed_timeout_sec: 0.0   # 0이면 부품이 안 보여도 계속 돈다. line2 부품은 arm2가 놓아야 오니 30초로 두면 그 전에 스스로 멈췄다(2026-12-16)
     camera_silent_sec: 1.0     # /blocks 줄이 이만큼 안 오면 카메라가 멈춘 것으로 보고 벨트를 세워 기다린다
     camera_give_up_sec: 40.0   # 이만큼 넘게 안 오면 자동을 끈다(보드 센서 다시 켜기 약 6초, 스크립트 다시 올리기 15초 + 켜기)
